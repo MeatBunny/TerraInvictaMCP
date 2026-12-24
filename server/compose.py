@@ -21,7 +21,8 @@ import time as _time
 
 import bridge
 import codestate
-from bridge import IS_WINDOWS, BridgeError, BridgeTimeout, VerbError
+from bridge import (IS_WINDOWS, LOADING_TOKEN, BridgeError, BridgeTimeout,
+                    CampaignLoading, VerbError)
 
 APPID = "1176470"
 EXE_NAME = "TerraInvicta.exe"
@@ -96,6 +97,17 @@ MAX_CRASH_RECOVERIES = 1
 # Seconds to wait for the bridge to go quiet after a stop, before a restart is
 # called failed.
 BRIDGE_DOWN_WAIT = 20
+
+# What an AI-planning hold is and what to do about one that does not clear.
+# Said by observe, by an advance call that ended on one, and by the refusal
+# after it, so the three cannot disagree.
+AI_HOLD_TEXT = (
+    "the game is holding the clock while it finishes the AI factions' "
+    "planning for the day. That clears by itself. Early in a campaign it was "
+    "measured at a fraction of a second; nothing was measured late in one. If "
+    "an advance call gains no days and ends under this hold, call advance once "
+    "more. Restart the game (game_stop, then game_start load=<the newest save "
+    "of this run>) only if that call ends under it again")
 
 # Consecutive polls that go unanswered before a waiting loop gives up and
 # reports the bridge as lost. A single failed poll is a busy main thread and
@@ -376,6 +388,17 @@ def _stall_block(t):
     return block if isinstance(block, dict) else None
 
 
+def _ai_hold(t):
+    """True when this query.time reading found the clock held for AI planning.
+
+    Read off the DLL's own verdict and not off `aiHold.active`: a paused or
+    blocked clock can carry an active hold underneath, and there the pause or
+    the block is what the caller has to clear.
+    """
+    block = _stall_block(t)
+    return block is not None and block.get("state") == "ai_hold"
+
+
 def _blocking_prompt():
     """The name of the prompt holding the clock, or None.
 
@@ -624,9 +647,13 @@ def pause_gate(name, args, read_only=False):
 # automatic restart are exactly the runs that must escalate to the refusal
 # rather than loop. `crash_recovered` is the one that clears the counter: the
 # game came back, the save reloaded, and the next call has a live game to run.
+# `ai_hold` is in it because the call gained no days and its last reading found
+# the clock held. That does not show that one hold lasted the whole budget, so
+# one more call is worth making; two in a row are for the refusal to stop.
 INERT_STOPS = frozenset(
     ("no_progress", "unknown", "mission_phase", "pause_limit",
-     "active_player_moved", "prompts_refused", "bridge_lost", "crashed"))
+     "active_player_moved", "prompts_refused", "bridge_lost", "crashed",
+     "ai_hold"))
 
 
 def _note_progress(days, reason):
@@ -822,6 +849,13 @@ def _bridge_down(seconds=BRIDGE_DOWN_WAIT):
         _time.sleep(1)
 
 
+def _hold_note():
+    """The hold text, when a hold is among the current zero-progress reasons."""
+    if "ai_hold" not in _RUN["zeroReasons"]:
+        return ""
+    return " ai_hold: %s." % AI_HOLD_TEXT
+
+
 def _zero_progress_next(reason):
     """The `next` line for a call that advanced no days, escalating with the
     number of fruitless calls before it. Called after _note_progress, so
@@ -830,15 +864,15 @@ def _zero_progress_next(reason):
         return ("no game days passed in this call (stopped on %s). One call "
                 "moving nothing is ordinary when a decision came up "
                 "immediately: deal with the stop reason and call advance "
-                "again." % reason)
+                "again.%s" % (reason, _hold_note()))
     return ("no game days passed in this call, and none in the %d before it "
             "(stop reasons: %s): the run appears stalled rather than slow. "
             "Read observe for the blocked flag and its cause, prompts for "
             "what is queued, combat_status for an unresolved fight, and "
             "log_tail which=player for an exception. The %dth fruitless call "
-            "in a row is refused rather than re-armed."
+            "in a row is refused rather than re-armed.%s"
             % (_RUN["zeroCalls"] - 1, ", ".join(_RUN["zeroReasons"]),
-               ZERO_PROGRESS_REFUSE))
+               ZERO_PROGRESS_REFUSE, _hold_note()))
 
 
 # ---------------------------------------------------------------- helpers
@@ -1328,10 +1362,48 @@ def _drop_note(answered):
         note += " (%s)" % reason
     return note
 
+# Unity's names for the two scenes, as `version` reports the active one.
+START_SCENE = "StartScreenScene"
+CAMPAIGN_SCENE = "SolarSystemScene"
+
+
+def _no_campaign():
+    """(scene, text): what a "no campaign" answer means right now.
+
+    The bridge gives that answer at the start screen and over a load that died
+    in the campaign scene. Templates there are half built, so the two need
+    opposite advice. `version` is read here rather than passed in, because a
+    reading from before the answer can describe the scene that just went.
+    """
+    ver = _try("version")
+    scene = ver.get("scene") if isinstance(ver, dict) else None
+    if scene == START_SCENE:
+        return scene, "no campaign loaded (main menu)"
+    if scene == CAMPAIGN_SCENE:
+        return scene, (
+            "no campaign is usable: the last load or unload did not finish, and "
+            "the start screen is not up. Do not run template, localize or "
+            "modcheck here, because they would read a half-built set. Restart "
+            "the game: game_stop, then game_start")
+    if scene:
+        return scene, (
+            "no campaign is loaded and the start screen is not up (active scene "
+            "%s). A game that has just started is still on its way there: retry "
+            "observe. If this does not change, restart the game: game_stop, then "
+            "game_start" % scene)
+    return None, (
+        "no campaign is loaded, and the bridge did not say whether the start "
+        "screen is up. A mod DLL whose version reply has no `scene` cannot say "
+        "it: rebuild or update the DLL. A screenshot shows which screen is up")
+
+
 def _campaign_loaded():
+    """Raises CampaignLoading in between, when neither answer is true."""
     try:
         bridge.call("query.time")
         return True
+    except CampaignLoading:
+        raise
     except VerbError:
         return False
 
@@ -1488,12 +1560,20 @@ def _observe(args, progress=None):
     report["version"] = _try("version")
     try:
         t = bridge.call("query.time")
+    except CampaignLoading as e:
+        report["campaign"] = False
+        report["campaignLoading"] = True
+        report["next"] = ("retry observe until campaignLoading is gone, then "
+                          "follow its next. %s" % e)
+        return report
     except VerbError:
         report["campaign"] = False
-        report["next"] = (
-            "no campaign loaded (main menu) -- load_game a save or "
-            "campaign_new to play; template/localize/modcheck work from here "
-            "and see the un-resolved all-scenario union")
+        scene, report["next"] = _no_campaign()
+        if scene == START_SCENE:
+            report["next"] += (
+                " -- load_game a save or campaign_new to play; "
+                "template/localize/modcheck work from here and see the "
+                "un-resolved all-scenario union")
         return report
     except BridgeError as e:
         report["bridge"] = ("lost mid-call (%s) -- the game may be loading; "
@@ -1562,6 +1642,8 @@ def _observe(args, progress=None):
             cause = ("a modal screen or alert -- alert_choose reports the "
                      "open alert")
         report["blockedCause"] = cause
+    if _ai_hold(t):
+        report["holdCause"] = AI_HOLD_TEXT
     # Reported even when the clock is running, because the flag can be read
     # before the pause lands and because a null means the read itself failed.
     if isinstance(t, dict) and "crashed" in t:
@@ -1947,8 +2029,9 @@ def advance(args, progress=None):
             "has not worked. Diagnose first -- observe for the blocked flag "
             "and its cause, prompts for what is queued, combat_status for an "
             "unresolved fight, log_tail which=player for an exception. "
-            "advance force=true runs anyway once the cause is understood."
-            % (_RUN["zeroCalls"], ", ".join(_RUN["zeroReasons"])))
+            "advance force=true runs anyway once the cause is understood.%s"
+            % (_RUN["zeroCalls"], ", ".join(_RUN["zeroReasons"]),
+               _hold_note()))
 
     t = bridge.call("query.time")
     start = _date_of(t)
@@ -1958,7 +2041,11 @@ def advance(args, progress=None):
         target = start + datetime.timedelta(days=int(args["days"]))
     else:
         raise ToolError("advance needs until=YYYY-MM-DD or days=N")
-    if target <= start:
+    # An armed run_until outlives the call that set it, so the clock can arrive
+    # between a budget stop and the call its `next` asked for. Only `until` can
+    # name the current date that way; a days count below one is a bad argument.
+    already_there = target == start and bool(args.get("until"))
+    if target <= start and not already_there:
         raise ToolError("target %s is not after the current date %s"
                         % (target, start))
 
@@ -1983,6 +2070,22 @@ def advance(args, progress=None):
 
     if _crashed(t):
         digest["stopReason"] = _recover_from_crash(digest, start, progress)
+        return _finish(digest, start, start)
+
+    # After the crash test and before anything that touches the clock, which is
+    # where the loop reads `reached` too. Arming here would clear the park the
+    # fired run_until left and play the clock past the target.
+    if already_there:
+        digest["stopReason"] = "reached"
+        digest["next"] = (
+            "the clock was already at %s when this call started, so there was "
+            "nothing to run. Call advance with a later date to go on."
+            % target.isoformat())
+        # The same date can also be read off a clock no run_until stopped, or
+        # one armed for a later date. An arm at this target pauses by itself.
+        if not t.get("paused") and t.get("run_until") != target.isoformat():
+            digest["next"] += (" The clock is not paused, and this call left "
+                               "it that way; time action=pause stops it.")
         return _finish(digest, start, start)
 
     # Read once, at the door: an engagement does not come and go inside one
@@ -2462,21 +2565,25 @@ def advance(args, progress=None):
             "lost poll instead. observe reports whether the process is still "
             "there, and game_start relaunches it." % e)
 
-    return _finish(digest, start, cur)
+    return _finish(digest, start, cur, _ai_hold(t))
 
 
-def _finish(digest, start, cur):
+def _finish(digest, start, cur, held=False):
     """Close a digest out and fold the call into the run state.
 
     Every exit that has a digest to report comes through here: the loop's
-    breaks, the crash exit that never entered the loop, and the transport
-    failures the loop is wrapped against. So a run cannot lose count of a
-    fruitless call by dying rather than stopping.
+    breaks, the crash and already-reached exits that never entered the loop,
+    and the transport failures the loop is wrapped against. So a run cannot
+    lose count of a fruitless call by dying rather than stopping.
 
     What still raises past it is the entry sequence before the loop -- the
     first query.time, the date parse, the speed and run_until arming. Those
     happen before the digest has anything in it, and a game that cannot answer
     them has nothing to report anyway.
+
+    `held` is whether the last clock reading found the clock held for AI
+    planning, which names a budget stop that moved nothing and explains a
+    pause-limit stop.
     """
     digest["endDate"] = cur.isoformat()
     days = (cur - start).days
@@ -2486,13 +2593,19 @@ def _finish(digest, start, cur):
     # as running out of budget: the budget reason reads as "it was going fine,
     # ask for more time", which is what kept the caller asking.
     if days == 0 and reason == "max_seconds":
-        digest["stopReason"] = "no_progress"
-        reason = "no_progress"
+        reason = "ai_hold" if held else "no_progress"
+        digest["stopReason"] = reason
     _note_progress(days, reason)
-    if days == 0:
+    # `reached` with no days is a target the clock was already at: a finished
+    # run, so the fruitless-call text does not apply to it.
+    if days == 0 and reason != "reached":
         digest["next"] = (_zero_progress_next(reason) + " "
                           + digest.get("next", "")).strip()
         digest["consecutiveZeroProgressCalls"] = _RUN["zeroCalls"]
+    # The banner names only the state. The text is already there when an earlier
+    # call of the same fruitless run ended on ai_hold.
+    if held and reason == "pause_limit" and AI_HOLD_TEXT not in digest["next"]:
+        digest["next"] += " ai_hold: %s." % AI_HOLD_TEXT
     return digest
 
 
@@ -2956,6 +3069,9 @@ def smoke_test(args, progress=None):
                 main_menu({}, progress)
                 returned_to_menu = True
         except (ToolError, VerbError, BridgeError) as e:
+            if idx == 0 and isinstance(e, CampaignLoading):
+                # Somebody else's load. The relaunch below would kill it.
+                raise
             # A transport failure joins the other two here because the way out
             # is the same one: the scenario before this one may have taken the
             # game down with it, and then every call on this path fails the
@@ -3170,6 +3286,13 @@ def selftest(args, progress=None):
     else:
         report["offline"]["versionMatch"] = _version_agreement(
             (None, "version reply had no mod field"))
+
+    report["loadGuard"] = (
+        "present" if isinstance(ver, dict) and "loadGuard" in ver else
+        "MISSING -- this DLL does not refuse reads while a campaign loads, so a "
+        "modcheck or template call during a load can crash the game. Rebuild "
+        "or update the mod DLL (run install.sh or install.ps1) and restart the "
+        "game. versionMatch does not show this.")
 
     served = bridge.verbs(refresh=True)
     import tools
@@ -4041,13 +4164,16 @@ def campaign_new(args, progress=None):
     # should reload.
     _entered_campaign()
     # The verb refuses, before it changes anything, while the start scene is
-    # still loading after a menu return; that one refusal is waited out.
+    # still loading after a menu return; those refusals are waited out.
     for attempt in range(HANDOFF_TRIES):
         try:
             reply = bridge.call("campaign.new", args)
         except VerbError as e:
-            if (attempt + 1 == HANDOFF_TRIES
-                    or not any(r in str(e) for r in HANDOFF_REFUSALS)):
+            if not any(r in str(e) for r in HANDOFF_REFUSALS):
+                raise
+            if attempt + 1 == HANDOFF_TRIES:
+                if isinstance(e, CampaignLoading):
+                    raise CampaignLoading(HANDOFF_LOADING % (HANDOFF_TRIES, e))
                 raise
             _time.sleep(HANDOFF_SLEEP)
             continue
@@ -4056,7 +4182,15 @@ def campaign_new(args, progress=None):
         return reply
 
 
-HANDOFF_REFUSALS = ("no start menu controller", "start menu is not initialized")
+HANDOFF_REFUSALS = ("no start menu controller", "start menu is not initialized",
+                    LOADING_TOKEN)
+# The load may be another client's or a person's, and then the start screen this
+# call needs is not what comes up.
+HANDOFF_LOADING = (
+    "this call started no campaign: a load or unload that was already running "
+    "refused it on all %d tries. Retry observe until campaignLoading is gone. "
+    "With the start screen up, call campaign_new again; with campaign=true, "
+    "somebody else's campaign is up, and main_menu has to unload it first. (%s)")
 HANDOFF_TRIES = 5
 HANDOFF_SLEEP = 2
 
@@ -4080,9 +4214,11 @@ def main_menu(args, progress=None):
     """
     seconds = _wait_secs(args.get("wait"), MENU_WAIT)
     if not _campaign_loaded():
-        return {"campaign": False,
-                "note": "no campaign was loaded; the start screen is already "
-                        "up and campaign_new answers from here"}
+        scene, text = _no_campaign()
+        if scene == START_SCENE:
+            text = ("no campaign was loaded; the start screen is already up "
+                    "and campaign_new answers from here")
+        return {"campaign": False, "note": text}
     out = bridge.call("game.main_menu",
                       {"save": _flag(args, "save", False)})
     # Every counter here described the campaign being unloaded.
@@ -4094,16 +4230,24 @@ def main_menu(args, progress=None):
             progress(int(_time.monotonic() - t0), seconds,
                      "returning to the main menu")
         try:
-            if not _campaign_loaded():
-                return {"campaign": False, "returned": out,
-                        "seconds": round(_time.monotonic() - t0, 1),
-                        "next": "the start screen is up; campaign_new or "
-                                "load_game from here"}
-        except BridgeError:
-            # The scene swap can drop the session the way a save load does.
+            if _campaign_loaded():
+                continue
+        except (BridgeError, CampaignLoading):
+            # Still unloading: the start screen is not up yet. The scene swap
+            # can also drop the session the way a save load does.
             continue
+        scene, text = _no_campaign()
+        if scene == CAMPAIGN_SCENE:
+            raise ToolError(text)
+        if scene and scene != START_SCENE:
+            continue
+        return {"campaign": False, "returned": out,
+                "seconds": round(_time.monotonic() - t0, 1),
+                "next": "the start screen is up; campaign_new or load_game "
+                        "from here" if scene else text}
     raise ToolError(
-        "the campaign was still loaded %ds after game.main_menu was accepted. "
+        "the start screen was not up %ds after game.main_menu was accepted: the "
+        "campaign is still loaded, or its unload has not finished. "
         "The engine's teardown is ClearGameData plus an async scene load, so "
         "a stall here is the game's, not the bridge's: read log_tail "
         "which=player for an exception in it, and observe for whether the "

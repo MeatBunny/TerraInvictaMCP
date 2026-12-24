@@ -96,21 +96,16 @@ namespace TerraInvictaMCP
             if (engaged) throw new VerbError("already engaged; release first");
             if (smart != "campaign" && smart != "brutal")
                 throw new VerbError("smart must be campaign or brutal");
-            // Refused rather than degraded: with no setter delegate every Swap is a
-            // no-op, and with a window unpatched that planner surface plays at campaign
-            // difficulty. Either way a brutal run measures something other than what it
-            // claims, and a silent downgrade of the thing being measured is worse than
-            // a refusal at the door.
-            if (smart == "brutal" && SetDifficulty == null)
-                throw new VerbError("the difficulty property setter delegate could not be "
-                    + "built (a game update likely changed TIGlobalValuesState.difficulty), "
-                    + "so brutal difficulty windows cannot be armed; engage with "
-                    + "smart=campaign instead");
-            if (smart == "brutal" && !windowsPatched)
-                throw new VerbError("not every difficulty window patched (a game update "
-                    + "likely renamed a planner method; status reports difficultyWindows "
-                    + "false), so part of a brutal run would play at campaign difficulty; "
-                    + "engage with smart=campaign instead");
+            // Refused rather than degraded: with an override absent, that parameter
+            // stays at the campaign's value, so a brutal run measures something other
+            // than what it claims, and a silent downgrade of the thing being measured
+            // is worse than a refusal at the door.
+            if (smart == "brutal" && !brutalPatched)
+                throw new VerbError("not every brutal override patched (a game update "
+                    + "likely renamed a planner method, a TIGlobalConfig method or a "
+                    + "TIGlobalConfig field; Player.log names it and status reports "
+                    + "difficultyWindows false), so part of a brutal run would play at "
+                    + "campaign difficulty; engage with smart=campaign instead");
             // Refused rather than degraded: isAI serializes, and LoadGame makes the
             // first non-AI player the active one, so without the shim every save
             // taken while engaged (the game's own autosaves included) loads with
@@ -121,7 +116,7 @@ namespace TerraInvictaMCP
                     + "SaveAllGameStates did not patch), so a save taken while engaged would "
                     + "load with the campaign handed to another faction; refusing to engage");
             // Refused rather than degraded, for the same reason as a brutal run with
-            // a window missing: the three lean on different parts of one plan, and a
+            // an override missing: the three lean on different parts of one plan, and a
             // run with two of them measures a planner nobody asked for.
             if (bias && !biasPatched)
                 throw new VerbError("not every victory-bias patch landed (a game update "
@@ -154,6 +149,7 @@ namespace TerraInvictaMCP
             // through planner reinitialization would otherwise carry its counts into
             // the next engagement.
             ResetBiasCounters();
+            ResetBrutalOverrides();
             deferredPhaseTicks = 0;
             resumedPauses = 0;
 
@@ -171,7 +167,9 @@ namespace TerraInvictaMCP
         //
         // Ordered so that a throw anywhere always errs toward handing the human
         // back control: the patch flag and isAI go first, and everything that can
-        // throw (planner reinitialization, status building) runs after. A release
+        // throw (planner reinitialization, status building) runs after. The rebuild
+        // drops a faction from the planner's list, which AiHold makes safe for a
+        // planning pass that is still running. A release
         // that half-completes must never leave the faction AI-flagged with the
         // postfix still narrowing isActivePlayer, which is the state QA saw and
         // could only escape with a save reload.
@@ -187,6 +185,7 @@ namespace TerraInvictaMCP
             engaged = false;
             brutal = false;
             victoryBias = false;
+            scopes.Clear();
             ClearBiasCache();
 
             // 2. Hand the faction back. Attempted even when the campaign identity
@@ -227,8 +226,8 @@ namespace TerraInvictaMCP
             o["missionPhaseGuard"] = phaseGuardPatched;
             o["deferredPhaseTicks"] = deferredPhaseTicks;
             o["resumedPauses"] = resumedPauses;
-            o["difficultyWindows"] = windowsPatched;
-            o["difficultySetter"] = SetDifficulty != null;
+            o["difficultyWindows"] = brutalPatched;
+            o["brutalOverrides"] = BrutalOverrides();
             o["victoryBias"] = engaged && victoryBias;
             o["victoryBiasPatches"] = biasPatched;
             o["victoryBiasHits"] = BiasHits();
@@ -296,13 +295,16 @@ namespace TerraInvictaMCP
 
         // Rebuilds AIFactions, numAIFactions and factionAIData from the current
         // isAI flags. Per-faction AI state needs no other seeding: to-do lists and
-        // the saving target rebuild on the next daily pass.
+        // the saving target rebuild at the start of the next game day. A planning pass
+        // may be running, and the clock may be held for one; AiHold covers both.
         static void Reinitialize()
         {
             try
             {
                 AIDailyFactionPlanner planner = AIDailyFactionPlanner.singleton;
-                if (planner != null) planner.Initialize();
+                if (planner == null) return;
+                planner.Initialize();
+                AiHold.FinishDay(planner);
             }
             catch (Exception e) { Server.LastError = Verbs.Note(e); }
         }
@@ -393,7 +395,8 @@ namespace TerraInvictaMCP
         // the wire did not ask for. Honored stops: a driver park
         // (time.pause, speed 0, or a fired run_until -- Verbs tracks these)
         // and an engine-blocked clock, which Play cannot clear and fighting
-        // would only mask.
+        // would only mask. A hold for AI planning sets neither the pause flag nor
+        // the block, so this never acts on one; it clears by itself.
         static void ResumeThroughPause()
         {
             try
@@ -528,6 +531,8 @@ namespace TerraInvictaMCP
         internal static void ResetMissionPhaseCollisions()
         {
             missionPhaseCollisions = 0;
+            // The stack holds faction objects of the campaign being unloaded.
+            scopes.Clear();
         }
 
         // ---- patch installation ----------------------------------------------
@@ -536,7 +541,7 @@ namespace TerraInvictaMCP
         static bool saveShimInstalled;
         static bool audiencePatched;
         static bool phaseGuardPatched;
-        static bool windowsPatched;
+        static bool brutalPatched;
         static bool biasPatched;
 
         // Every patch goes through one warn-and-skip path, applied by hand rather
@@ -571,63 +576,108 @@ namespace TerraInvictaMCP
                 "TIMissionPhaseState.StartNewMissionPhase",
                 nameof(StartMissionPhasePrefix), null, null);
 
-            InstallWindows(harmony);
+            InstallBrutal(harmony);
             InstallBias(harmony);
+            AiHold.Install(harmony);
         }
 
-        // The six leaf methods whose synchronous windows cover every read that
-        // differs between campaign difficulty and Brutal for a human faction's own
-        // planning. Leaves, not their callers: the planner drives several of these
-        // from coroutines, and a window spanning a coroutine would leave the swap
-        // standing across unrelated work.
+        // Installs smart=brutal: four parameters of TIGlobalConfig answer with their
+        // Brutal field while the engaged faction does its own planning. Nothing is
+        // written. Campaign difficulty is one field that every thread and every
+        // faction reads and that saves store, so the override sits on the way out of
+        // the four config methods instead.
         //
-        // Patched manually rather than by attribute: three are non-public, one is
-        // overloaded, and a missing method must warn and skip rather than take the
-        // mod down.
-        static void InstallWindows(Harmony harmony)
+        // Four scope methods say whose planning is running, and each parameter
+        // answers only inside its own:
+        //   councilor stat chasing          ManageCouncilors
+        //   passive, active research share  SetResearchPriorities and
+        //                                   DistributeResearchToSlots
+        //   attack fleet ratio              FactionGoal_AttackWithFleet
+        //                                   .GetMaximumFleetCombatValueRatio
+        // The research shares need both methods. SetResearchPriorities sets the
+        // research weights from the passive share, and the weights alone decide what
+        // each slot gets. DistributeResearchToSlots adds the two shares, doubles the
+        // sum and caps it at 0.8 while an AI faction focuses on global research, and
+        // credits GlobalResearchPurse with the income times that sum. Overriding one
+        // method alone sets the weights and the purse at different difficulties.
+        //
+        // Every scope method finishes its work before it returns, which the finalizer
+        // depends on: a coroutine method returns before its body runs, so a scope on
+        // one covers nothing.
+        //
+        // Every stat-chasing read outside ManageCouncilors keeps the campaign's value,
+        // because no councilor scope is open there. PlanMissionsTask reaches it through
+        // hostile-takeover scoring on a worker thread. The engine retries a faulted
+        // task on the main thread, where no scope is open either, so that read keeps
+        // the campaign's value too. AIReaction is no scope method because it acts for
+        // whichever factions an event touches. The multiplier differs from Brutal's
+        // only at difficulty 1.
+        //
+        // Mission odds keep the campaign's value on purpose: the planner's estimate
+        // and the engine's roll share one function, so overriding the estimate alone
+        // makes the faction misjudge its own missions.
+        //
+        // One missing method or field makes brutalPatched false, and engage then
+        // refuses smart=brutal. Every piece is attempted, so the log names each one
+        // that is missing.
+        static void InstallBrutal(Harmony harmony)
         {
-            var planner = typeof(AIDailyFactionPlanner);
             bool ok = true;
 
-            ok &= Patch(harmony,
-                AccessTools.Method(planner, "PerformAITaskGroup",
-                    new Type[] { typeof(TIFactionState), typeof(AITaskCategory) }),
-                "AIDailyFactionPlanner.PerformAITaskGroup", nameof(FactionArgPrefix));
+            ok &= PatchScope(harmony, typeof(AIDailyFactionPlanner), "ManageCouncilors",
+                new Type[] { typeof(TIFactionState), typeof(GameTimeManager) },
+                nameof(CouncilorScopePrefix));
+            ok &= PatchScope(harmony, typeof(AIDailyFactionPlanner), "SetResearchPriorities",
+                new Type[] { typeof(TIFactionState) }, nameof(ResearchPlanScopePrefix));
+            ok &= PatchScope(harmony, typeof(TIFactionState), "DistributeResearchToSlots",
+                new Type[] { typeof(float) }, nameof(ResearchSplitScopePrefix));
+            ok &= PatchScope(harmony, typeof(FactionGoal_AttackWithFleet),
+                "GetMaximumFleetCombatValueRatio", Type.EmptyTypes,
+                nameof(FleetRatioScopePrefix));
 
-            ok &= Patch(harmony,
-                AccessTools.Method(planner, "ReviewAndSetGoals",
-                    new Type[] { typeof(TIFactionState) }),
-                "AIDailyFactionPlanner.ReviewAndSetGoals", nameof(FactionArgPrefix));
+            ok &= PatchOverride(harmony,
+                "GetAICriticalCouncilorStatChasingAggressivenessDifficultyScaling",
+                Type.EmptyTypes, "AI_CouncilorStatChasingMultiplier_B",
+                nameof(StatChasingPostfix));
+            ok &= PatchOverride(harmony, "GetPassiveTechInvestmentDifficultyScaling",
+                Type.EmptyTypes, "passiveTechInvestment_B", nameof(PassiveSharePostfix));
+            ok &= PatchOverride(harmony, "GetActiveTechInvestmentDifficultyScaling",
+                Type.EmptyTypes, "activeTechInvestment_B", nameof(ActiveSharePostfix));
+            ok &= PatchOverride(harmony, "AI_GetDifficultyBasedMaxAttackFleetStrengthRatio",
+                new Type[] { typeof(bool) }, "maxHumanAttackFleetStrengthRatio_B",
+                nameof(FleetRatioPostfix));
 
-            ok &= Patch(harmony,
-                AccessTools.Method(typeof(AICouncilorMissionPlanner), "PlanMissionsTask",
-                    new Type[] { typeof(TIFactionState) }),
-                "AICouncilorMissionPlanner.PlanMissionsTask", nameof(FactionArgPrefix));
-
-            ok &= Patch(harmony,
-                AccessTools.Method(typeof(FactionGoal_AttackWithFleet),
-                    "GetMaximumFleetCombatValueRatio"),
-                "FactionGoal_AttackWithFleet.GetMaximumFleetCombatValueRatio",
-                nameof(GoalScopePrefix));
-
-            ok &= Patch(harmony,
-                AccessTools.Method(planner, "JealousyAndDeescalation"),
-                "AIDailyFactionPlanner.JealousyAndDeescalation", nameof(FactionArgPrefix));
-
-            // AIDailyFactionPlanner.AIReaction is deliberately not patched. It
-            // iterates every faction internally, and its state argument only
-            // selects the event's subject, so a window scoped from that argument
-            // would cover every faction's reactive planning rather than the
-            // engaged faction's. Its one difficulty read is gated > 1 and inert at
-            // Normal or above anyway, so reactive planning on a Forgiving campaign
-            // stays at campaign difficulty. Contamination is not worth that.
-
-            windowsPatched = ok;
+            brutalPatched = ok;
         }
 
-        static bool Patch(Harmony harmony, MethodBase target, string label, string prefixName)
+        // DeclaredMethod, because Method also searches base types: if the attack goal
+        // lost its own GetMaximumFleetCombatValueRatio, Method would answer with the
+        // base class's body and the patch would report installed.
+        static bool PatchScope(Harmony harmony, Type type, string name, Type[] parameters,
+            string prefixName)
         {
-            return Patch(harmony, target, label, prefixName, null, nameof(RestoreFinalizer));
+            return Patch(harmony, AccessTools.DeclaredMethod(type, name, parameters),
+                type.Name + "." + name, prefixName, null, nameof(ScopeFinalizer));
+        }
+
+        // The postfixes name their fields directly, so a rename is a compile error.
+        // The field is still looked up here, because this DLL can meet a game build
+        // newer than the one it was compiled against: a postfix whose field is gone
+        // throws from inside the game's own call, engaged or not.
+        static bool PatchOverride(Harmony harmony, string name, Type[] parameters,
+            string fieldName, string postfixName)
+        {
+            FieldInfo field = AccessTools.DeclaredField(typeof(TIGlobalConfig), fieldName);
+            MethodInfo method =
+                AccessTools.DeclaredMethod(typeof(TIGlobalConfig), name, parameters);
+            if (field == null || field.FieldType != typeof(float))
+            {
+                Main.Log.Log("WARNING: TIGlobalConfig." + fieldName
+                    + " not found; that brutal override is absent.");
+                if (method != null) return false;
+            }
+            // Patch logs a missing method, so one missing beside its field is named too.
+            return Patch(harmony, method, "TIGlobalConfig." + name, null, postfixName, null);
         }
 
         // harmony.Patch itself is inside the try: an unresolvable target is only
@@ -725,9 +775,9 @@ namespace TerraInvictaMCP
             }
         }
 
-        // Scoped exactly like Swap, minus the campaign identity test: a stale scope
-        // costs one skewed evaluation rather than a stranded value, and Tick
-        // releases the engagement when the campaign changes.
+        // Main thread only, for the engaged faction. The campaign's identity is not
+        // tested: a stale scope costs one skewed evaluation, and Tick releases the
+        // engagement when the campaign changes.
         static bool Biased(TIFactionState scope)
         {
             return engaged && victoryBias
@@ -1049,82 +1099,129 @@ namespace TerraInvictaMCP
             unmetMajorBodies = null;
         }
 
-        // ---- difficulty windows ----------------------------------------------
+        // ---- brutal overrides ------------------------------------------------
 
-        const int NoSwap = int.MinValue;
+        enum ScopeKind { Councilors, Research, FleetRatio }
 
-        // Exactly 4, never anything else: the ship-cost dictionary throws on keys
-        // outside 1..4.
-        const int Brutal = 4;
-
-        // The campaign's own difficulty while a window holds the spoof, so the save
-        // shim can put the real value on disk. NoSwap when no window is open.
-        static int openWindowPrior = NoSwap;
-
-        static readonly MethodInfo DifficultySetter =
-            AccessTools.PropertySetter(typeof(TIGlobalValuesState), "difficulty");
-
-        // Open delegate built once; MethodInfo.Invoke would box on every call.
-        static readonly Action<TIGlobalValuesState, int> SetDifficulty = MakeSetter();
-
-        static Action<TIGlobalValuesState, int> MakeSetter()
+        struct Scope
         {
-            if (DifficultySetter == null) return null;
-            try
-            {
-                return (Action<TIGlobalValuesState, int>)Delegate.CreateDelegate(
-                    typeof(Action<TIGlobalValuesState, int>), DifficultySetter);
-            }
-            catch (Exception) { return null; }
+            public TIFactionState faction;
+            public ScopeKind kind;
         }
 
-        static void Swap(TIFactionState scope, ref int __state)
-        {
-            __state = NoSwap;
-            if (!engaged || !brutal) return;
-            if (SetDifficulty == null) return;
-            // Every patched method runs on the main thread today; skipping the swap
-            // anywhere else keeps a future game patch from interleaving swap and
-            // restore pairs.
-            if (Thread.CurrentThread.ManagedThreadId != Main.MainThreadId) return;
-            if (!ReferenceEquals(scope, faction)) return;
+        // The scope methods now running, innermost last. Main thread only. Every
+        // faction is recorded, not only the engaged one, so that a scope method called
+        // for another faction inside the engaged faction's scope reads campaign values.
+        // Only a scope method records a faction: a stat-chasing read made directly for
+        // another faction inside the engaged faction's ManageCouncilors gets Brutal's
+        // value. The two values differ only at the lowest difficulty.
+        static readonly List<Scope> scopes = new List<Scope>();
 
-            TIGlobalValuesState gv = SafeGlobalValues();
-            if (gv == null || !ReferenceEquals(gv, campaign)) return;
-            int current = gv.difficulty;
-            // Nested patched calls no-op while already at target, so restore order
-            // between them cannot matter, and only the outermost window records the
-            // campaign's own value.
-            if (current == Brutal) return;
-            __state = current;
-            openWindowPrior = current;
-            SetDifficulty(gv, Brutal);
+        static int statChasingOverrides;
+        static int passiveShareOverrides;
+        static int activeShareOverrides;
+        static int fleetRatioOverrides;
+
+        // Returns the depth after the push, or 0 when nothing was pushed. Harmony
+        // also leaves __state at 0 when a prefix never ran, so the finalizer reads
+        // both cases the same way.
+        static int PushScope(TIFactionState scopeFaction, ScopeKind kind)
+        {
+            if (!engaged || !brutal) return 0;
+            if (Thread.CurrentThread.ManagedThreadId != Main.MainThreadId) return 0;
+            scopes.Add(new Scope { faction = scopeFaction, kind = kind });
+            return scopes.Count;
         }
 
-        static void FactionArgPrefix(TIFactionState faction, ref int __state)
+        static void CouncilorScopePrefix(TIFactionState faction, out int __state)
         {
-            Swap(faction, ref __state);
+            __state = PushScope(faction, ScopeKind.Councilors);
         }
 
-        static void GoalScopePrefix(TIFactionGoalState __instance, ref int __state)
+        static void ResearchPlanScopePrefix(TIFactionState faction, out int __state)
         {
-            Swap(__instance != null ? __instance.faction : null, ref __state);
+            __state = PushScope(faction, ScopeKind.Research);
+        }
+
+        static void ResearchSplitScopePrefix(TIFactionState __instance, out int __state)
+        {
+            __state = PushScope(__instance, ScopeKind.Research);
+        }
+
+        static void FleetRatioScopePrefix(TIFactionGoalState __instance, out int __state)
+        {
+            __state = PushScope(__instance.faction, ScopeKind.FleetRatio);
         }
 
         // Finalizer, not postfix: it runs even when the original, or another mod's
-        // patch, throws. difficulty serializes into saves and nothing resets it
-        // after campaign creation, so a stranded swap would be permanent. If our
-        // prefix never ran, Harmony leaves __state at default(int) = 0, so only
-        // values a campaign can actually hold are restored.
-        static Exception RestoreFinalizer(Exception __exception, int __state)
+        // patch, throws. It cuts back to the depth before its own push, which also
+        // holds when the stack was cleared while the scope was open. It returns void
+        // so that Harmony rethrows the exception untouched.
+        static void ScopeFinalizer(int __state)
         {
-            if (__state >= 1 && __state <= 4 && SetDifficulty != null)
-            {
-                TIGlobalValuesState gv = SafeGlobalValues();
-                if (gv != null) SetDifficulty(gv, __state);
-                openWindowPrior = NoSwap;
-            }
-            return __exception;
+            if (__state > 0 && scopes.Count >= __state)
+                scopes.RemoveRange(__state - 1, scopes.Count - __state + 1);
+        }
+
+        // The thread test guards the stack as well as the value: a worker thread that
+        // reads a parameter while the main thread has a scope open gets the campaign's
+        // value.
+        static bool Overriding(ScopeKind kind)
+        {
+            if (!engaged || !brutal) return false;
+            if (Thread.CurrentThread.ManagedThreadId != Main.MainThreadId) return false;
+            if (scopes.Count == 0) return false;
+            Scope innermost = scopes[scopes.Count - 1];
+            return innermost.kind == kind && ReferenceEquals(innermost.faction, faction);
+        }
+
+        static void StatChasingPostfix(TIGlobalConfig __instance, ref float __result)
+        {
+            if (!Overriding(ScopeKind.Councilors)) return;
+            __result = __instance.AI_CouncilorStatChasingMultiplier_B;
+            statChasingOverrides++;
+        }
+
+        static void PassiveSharePostfix(TIGlobalConfig __instance, ref float __result)
+        {
+            if (!Overriding(ScopeKind.Research)) return;
+            __result = __instance.passiveTechInvestment_B;
+            passiveShareOverrides++;
+        }
+
+        static void ActiveSharePostfix(TIGlobalConfig __instance, ref float __result)
+        {
+            if (!Overriding(ScopeKind.Research)) return;
+            __result = __instance.activeTechInvestment_B;
+            activeShareOverrides++;
+        }
+
+        static void FleetRatioPostfix(TIGlobalConfig __instance, bool alien, ref float __result)
+        {
+            if (alien || !Overriding(ScopeKind.FleetRatio)) return;
+            __result = __instance.maxHumanAttackFleetStrengthRatio_B;
+            fleetRatioOverrides++;
+        }
+
+        // How many times each override was applied since engage. Applied is not
+        // changed: where the campaign's value equals Brutal's, the count still rises.
+        static JObject BrutalOverrides()
+        {
+            var counts = new JObject();
+            counts["councilorStatChasing"] = statChasingOverrides;
+            counts["passiveResearchShare"] = passiveShareOverrides;
+            counts["activeResearchShare"] = activeShareOverrides;
+            counts["attackFleetRatio"] = fleetRatioOverrides;
+            return counts;
+        }
+
+        static void ResetBrutalOverrides()
+        {
+            scopes.Clear();
+            statChasingOverrides = 0;
+            passiveShareOverrides = 0;
+            activeShareOverrides = 0;
+            fleetRatioOverrides = 0;
         }
 
         // ---- always-on patches ------------------------------------------------
@@ -1183,7 +1280,6 @@ namespace TerraInvictaMCP
         struct SaveState
         {
             public bool clearedAI;
-            public int spoofedDifficulty;   // NoSwap when nothing was put back
             public bool restoredNotifications;
             // Carried rather than re-read: the finalizer must reverse what this
             // prefix did, to the faction it did it to.
@@ -1197,19 +1293,12 @@ namespace TerraInvictaMCP
         // which the planner then dereferences. Clearing the flag for the duration
         // of the write makes every save vanilla-shaped.
         //
-        // Difficulty rides along for the same reason and closes a whole latent
-        // class rather than one known path: a save reached from inside an open
-        // brutal window would otherwise write 4 into a campaign that is not Brutal,
-        // and difficulty never resets after campaign creation. Whatever reaches
-        // disk sees the campaign's own value.
-        //
-        // Finalizer for both restores, per the same rule as the difficulty windows:
-        // an exception mid-save must not leave the engagement half-dismantled.
+        // Finalizer for both restores: an exception mid-save must not leave the
+        // engagement half-dismantled.
         static void SavePrefix(out SaveState __state)
         {
             __state = new SaveState();
             __state.clearedAI = false;
-            __state.spoofedDifficulty = NoSwap;
             if (!engaged) return;
             __state.faction = faction;
 
@@ -1230,23 +1319,10 @@ namespace TerraInvictaMCP
                 RestoreNotificationValues(__state.faction, priorNotifications);
                 __state.restoredNotifications = true;
             }
-
-            int prior = openWindowPrior;
-            if (prior < 1 || prior > 4 || SetDifficulty == null) return;
-            TIGlobalValuesState gv = SafeGlobalValues();
-            if (gv == null || gv.difficulty == prior) return;
-            __state.spoofedDifficulty = gv.difficulty;
-            SetDifficulty(gv, prior);
         }
 
         static Exception SaveFinalizer(Exception __exception, SaveState __state)
         {
-            if (__state.spoofedDifficulty >= 1 && __state.spoofedDifficulty <= 4
-                && SetDifficulty != null)
-            {
-                TIGlobalValuesState gv = SafeGlobalValues();
-                if (gv != null) SetDifficulty(gv, __state.spoofedDifficulty);
-            }
             if (__state.restoredNotifications && __state.faction != null)
                 SuppressNotificationValues(__state.faction);
             if (__state.clearedAI)

@@ -9,8 +9,9 @@ namespace TerraInvictaMCP
     {
         public static UnityModManager.ModEntry.ModLogger Log;
 
-        // The difficulty windows skip their swap off the main thread rather than
-        // risk interleaved swap and restore pairs.
+        // The brutal overrides and the victory bias act on this thread only. The
+        // engine plans missions on a worker thread, and the scope stack behind the
+        // overrides belongs to this one.
         public static int MainThreadId;
 
         static Harmony harmony;

@@ -34,6 +34,7 @@ untagged-vs-untagged collision is a silent drop; a tag no scenario declares
 is unreachable content.
 """
 import collections
+import glob
 import gzip
 import hashlib
 import json
@@ -80,6 +81,7 @@ CHECK_NAMES = ("merge", "refs", "locale", "conflicts", "reach")
 
 sys.path.insert(0, _HERE)
 import bridge as _bridge_default                    # noqa: E402
+from bridge import CampaignLoading                  # noqa: E402
 
 # Saves: bridge owns the resolution (Proton prefix on Linux, registry-resolved
 # Documents on Windows, TIBRIDGE_SAVES over both) so the tools and modcheck can
@@ -101,10 +103,14 @@ class _Session:
 
     def call(self, cmd, **args):
         """One verb call. Returns the reply dict; raises the bridge's
-        BridgeError on transport failure."""
+        BridgeError on transport failure, and CampaignLoading when the game
+        refuses reads because a campaign is loading. That one ends the run:
+        nothing was read, so there is nothing to say about any mod."""
         req = {"id": self.next_id, "cmd": cmd, "args": args}
         self.next_id += 1
-        return self.bridge.send(req, timeout=self.timeout, port=None)
+        resp = self.bridge.send(req, timeout=self.timeout, port=None)
+        _bridge_default.raise_if_loading(resp)
+        return resp
 
     def probe(self):
         """Feature-detect: is the bridge up, and which verbs does it serve."""
@@ -360,6 +366,8 @@ class EnumTable:
         self._budget_refused = False
         try:
             resp = session.call("query.enums", scope=scope)
+        except CampaignLoading:
+            raise
         except Exception as e:
             self._fail("transport", "the query.enums call did not complete: %s" % e)
             return None
@@ -1989,23 +1997,37 @@ def check_locale(session, only_mod, scenario, verbose):
         # Differential coverage through the engine.
         if online:
             # A key that resolves nowhere is a finding only where the offline
-            # branch would report it: a new entry of a class vanilla keys.
-            want = []
+            # branch would report it: a new entry of a class vanilla keys. A
+            # description also needs a class that vanilla describes.
+            #
+            # Entries that share a localizationAlias read the same key, so
+            # `readers` holds one row per key: field, whether a finding is due
+            # when the key is found nowhere, whether one is due when it fell
+            # back, and the entries that read it.
+            readers = {}
             for cls, dns in sorted(touched.items()):
                 van, _ = vanilla_entries(cls + ".json")
                 keyed = _class_requires_display_name(cls)
+                described = _class_has_descriptions(cls)
                 for dn in sorted(dns):
                     entry = (uni.classes.get(cls) or {}).get(dn)
                     required = keyed and van is not None and dn not in van
-                    for field in ("displayName", "description"):
+                    for field, reads in (("displayName", True),
+                                         ("description", described)):
                         for key in _loc_keys(cls, field, dn, entry):
-                            want.append((mod.name, field, key, required))
+                            row = readers.setdefault(
+                                key, {"field": field, "required": False,
+                                      "reads": reads, "entries": []})
+                            row["required"] |= required and reads
+                            if dn not in row["entries"]:
+                                row["entries"].append(dn)
+            want = list(readers.items())
             # The DLL takes at most 200 keys per call.
             for i in range(0, len(want), 200):
                 chunk = want[i:i + 200]
                 try:
                     resp = session.call("query.localize",
-                                        keys=[w[2] for w in chunk])
+                                        keys=[key for key, _ in chunk])
                 except session.bridge.BridgeError as e:
                     degraded.append("bridge stopped answering: %s" % e)
                     online = False
@@ -2017,13 +2039,18 @@ def check_locale(session, only_mod, scenario, verbose):
                 got = {r.get("key"): r for r in
                        (resp["data"] if isinstance(resp["data"], list)
                         else resp["data"].get("results") or [])}
-                for mname, field, key, required in chunk:
+                for key, row in chunk:
                     checked_keys += 1
                     r = got.get(key)
                     if r is None or (r.get("found") and
                                      not r.get("fellBack")):
                         continue
-                    if not r.get("found") and not required:
+                    if not r.get("found") and not row["required"]:
+                        continue
+                    # A key that fell back exists in English and lacks the
+                    # game's language: a translation gap in any class the
+                    # engine reads the field of, new entry or not.
+                    if r.get("fellBack") and not row["reads"]:
                         continue
                     if r.get("fellBack"):
                         kind = "fellBack"
@@ -2031,17 +2058,21 @@ def check_locale(session, only_mod, scenario, verbose):
                     else:
                         kind = "missingKey"
                         why = "resolves nowhere in the engine"
-                    sev = "MISMATCH" if field == "displayName" else "WARN"
+                    sev = ("MISMATCH" if row["field"] == "displayName"
+                           else "WARN")
+                    shared = (row["entries"] if len(row["entries"]) > 1
+                              else None)
                     item = _finding(
-                        mod=mname, verdict=sev, kind=kind, key=key,
+                        mod=mod.name, verdict=sev, kind=kind, key=key,
+                        entries=shared,
                         detail="%s %s" % (key, why),
                         nextStep="add the key to the mod's .en file (and "
                                  "the scenario-postfixed variant when the "
                                  "entry is scenario content)")
                     (verdicts if sev == "MISMATCH" else warnings).append(
                         item if sev == "MISMATCH" else
-                        _finding(mod=mname, warning=item["detail"],
-                                 kind=kind, key=key,
+                        _finding(mod=mod.name, warning=item["detail"],
+                                 kind=kind, key=key, entries=shared,
                                  nextStep=item["nextStep"]))
         else:
             # Offline approximation: keys present in the mod's own .en file.
@@ -2050,20 +2081,27 @@ def check_locale(session, only_mod, scenario, verbose):
                 van, _ = vanilla_entries(cls + ".json")
                 van_loc = _vanilla_loc_keys(cls)
                 have = set(mod_keys) | van_loc
+                # One row per key, as online: {key: entries that read it}.
+                readers = {}
                 for dn in sorted(dns):
-                    new_entry = van is not None and dn not in van
-                    keys = _loc_keys(cls, "displayName", dn,
-                                     (uni.classes.get(cls) or {}).get(dn))
-                    checked_keys += len(keys)
-                    for key in ([k for k in keys if k not in have]
-                                if new_entry and keyed else ()):
+                    for key in _loc_keys(cls, "displayName", dn,
+                                         (uni.classes.get(cls) or {}).get(dn)):
+                        if dn not in readers.setdefault(key, []):
+                            readers[key].append(dn)
+                checked_keys += len(readers)
+                for key, entries in readers.items():
+                    new = [dn for dn in entries
+                           if van is not None and dn not in van]
+                    if new and keyed and key not in have:
                         verdicts.append(_finding(
                             mod=mod.name, verdict="MISMATCH", kind="missingKey",
                             key=key,
+                            entries=entries if len(entries) > 1 else None,
                             detail="new entry %s/%s has no displayName key in "
-                                   "the mod's .en file or vanilla" % (cls, dn),
+                                   "the mod's .en file or vanilla"
+                                   % (cls, new[0]),
                             nextStep="add %s=... to the mod's .en file" % key))
-                    for key in (keys if postfix else ()):
+                    if postfix:
                         pkey = key + postfix
                         if pkey in mod_keys and key not in mod_keys and \
                                 key not in van_loc:
@@ -2071,7 +2109,7 @@ def check_locale(session, only_mod, scenario, verbose):
                                 mod=mod.name, key=pkey,
                                 warning="postfixed key present but the base "
                                         "key resolves nowhere on disk"))
-                        if new_entry and key in mod_keys and \
+                        if new and key in mod_keys and \
                                 pkey not in mod_keys:
                             lints.append(_finding(
                                 mod=mod.name, lint="postfixGap", key=pkey,
@@ -2141,6 +2179,14 @@ def _class_requires_display_name(cls):
     return _DISPLAY_NAME_CACHE[cls]
 
 
+def _class_has_descriptions(cls):
+    """True when vanilla localizes a description for at least one entry of the
+    class. The engine never reads the key for some classes (nations, narrative
+    events), so a new entry without one is not missing anything."""
+    prefix = cls + ".description."
+    return any(k.startswith(prefix) for k in _vanilla_loc_keys(cls))
+
+
 def _vanilla_loc_keys(cls):
     """The vanilla en localization keys for one template class."""
     if cls in _VAN_LOC_CACHE:
@@ -2149,14 +2195,14 @@ def _vanilla_loc_keys(cls):
                         "Localization", "en", cls + ".en")
     pairs, _err = _parse_loc_file(path)
     keys = set(pairs)
-    # DLC localization is a second source.
-    for label, tdir in dlc_template_dirs():
-        loc = os.path.join(os.path.dirname(tdir), "..", "Localization", "en",
-                           cls + ".en")
-        loc = os.path.normpath(loc)
-        if os.path.exists(loc):
-            pairs, _err = _parse_loc_file(loc)
-            keys.update(pairs)
+    # DLC localization is a second source. It sits in one folder per scenario
+    # under the language folder, and those names do not match the scenarios'
+    # template folders.
+    for loc in sorted(glob.glob(os.path.join(
+            glob.escape(DLC_DIR), "*", "Localization", "en", "*",
+            cls + ".en"))):
+        pairs, _err = _parse_loc_file(loc)
+        keys.update(pairs)
     _VAN_LOC_CACHE[cls] = keys
     return keys
 
@@ -2825,7 +2871,8 @@ def workshop_status(mod=None):
 
 def run(bridge, mod=None, check="all", scenario=None, verbose=False):
     """The modcheck tool's engine. `bridge` is a module-like object exposing
-    send(request, timeout, port) and BridgeError."""
+    send(request, timeout, port) and BridgeError. Raises
+    bridge.CampaignLoading when a campaign load refuses the reads."""
     if check in (None, "", "all"):
         selected = list(CHECK_NAMES)
     elif check in CHECK_NAMES:
@@ -2848,6 +2895,8 @@ def run(bridge, mod=None, check="all", scenario=None, verbose=False):
     for name in selected:
         try:
             checks[name] = runners[name]()
+        except CampaignLoading:
+            raise       # not a result of this check, and the next would hit it
         except Exception as e:  # a check must never take the tool down
             checks[name] = _check_result(
                 "ERROR", {"error": "%s: %s" % (type(e).__name__, e)},
@@ -2901,5 +2950,8 @@ if __name__ == "__main__":
     elif _check == "workshop_status":
         _out = workshop_status(_mod)
     else:
-        _out = run(_bridge_default, mod=_mod, check=_check)
+        try:
+            _out = run(_bridge_default, mod=_mod, check=_check)
+        except CampaignLoading as _e:
+            sys.exit(str(_e))
     print(json.dumps(_out, indent=2))

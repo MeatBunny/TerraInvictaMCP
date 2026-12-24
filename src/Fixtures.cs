@@ -599,7 +599,7 @@ namespace TerraInvictaMCP
         {
             return Safe<TIHabState>(delegate
             {
-                List<TIHabState> habs = faction.habs;
+                IReadOnlyList<TIHabState> habs = faction.habs;
                 if (habs == null) return null;
                 for (int i = 0; i < habs.Count; i++)
                 {

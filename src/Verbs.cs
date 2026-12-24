@@ -144,6 +144,10 @@ namespace TerraInvictaMCP
                 Verb verb;
                 if (!table.TryGetValue(req.cmd, out verb))
                     return Error(id, "unknown command '" + req.cmd + "'");
+                // Asked per request rather than once per drain: campaign.new and
+                // saves.load open the window for whatever is queued behind them.
+                if (!LoadGuard.Serves(req.cmd) && CampaignLoading)
+                    return Error(id, LoadGuard.Message(GameControl.handlingException));
                 if (verb.needsCampaign && !HasCampaign) return Error(id, "no campaign");
                 JToken data = verb.fn(req.args != null ? req.args : new JObject());
                 return Ok(id, data);
@@ -169,6 +173,101 @@ namespace TerraInvictaMCP
                 try { return GameStateManager.GlobalValues() != null && GameControl.loadcycle100; }
                 catch (Exception) { return false; }
             }
+        }
+
+        // The start screen of the scene that is up. Unity's null test drops it when
+        // that scene goes.
+        static StartMenuController startMenu;
+
+        static readonly LoadGuard loadGuard = new LoadGuard();
+        static int loggedLoadTimeouts;
+
+        // True from the launch of a campaign, a load or a return to the start screen
+        // until the campaign is usable or the start screen is up. Main thread only.
+        // Read every frame by Tick as well as per request, because LoadGuard works on
+        // what changed since the frame before.
+        static bool CampaignLoading
+        {
+            get { return loadGuard.Step(ReadLoad()); }
+        }
+
+        // What the engine sets for itself, so a load that a person or the game started
+        // counts like one a verb started.
+        //
+        // - unloading goes up in ViewControl.ClearGameData, a frame before that teardown
+        //   clears the game states, and comes down in ResetLoadingState, after the
+        //   clear. The same call takes loaded down. It is the last step of a coroutine,
+        //   so both stay up when that coroutine dies first.
+        // - loaded is loadcycle100. The campaign scene without it is a campaign being
+        //   built: the scene is active before SolarSystemBootstrap runs and clears the
+        //   states again, and VisualizerLoader raises the flag after the last startup
+        //   state exists. A skirmish has one more: SkirmishSetup creates its
+        //   TISpaceCombatState from the StartupComplete event, about a frame after the
+        //   flag, and the regions that a template read needs exist by then.
+        // - launching is a loading screen. No engine flag covers the scene load on the
+        //   start screen, but each of its routes into a campaign raises one first.
+        // - finishedFrame is written at the end of CompleteInit and nowhere else. The
+        //   engine takes it from a copy of Time.frameCount that it refreshes once a
+        //   frame, so it is never ahead of frame.
+        static LoadGuard.Reading ReadLoad()
+        {
+            var r = new LoadGuard.Reading();
+            r.unloading = GameControl.gameStartedUnloading;
+            r.loaded = GameControl.loadcycle100;
+            r.crashed = GameControl.handlingException;
+            r.finishedFrame = GameControl.frameFinishedLoading;
+            r.frame = Time.frameCount;
+            r.now = RealTime();
+            r.hasStates = true;
+            // A campaign that is up: no scene lookup on its frames.
+            if (r.loaded && !r.unloading) return r;
+            string scene = ActiveSceneName();
+            if (scene == SolarSystemScene)
+            {
+                r.scene = LoadGuard.Scene.Campaign;
+                if (r.unloading)
+                    r.hasStates = Safe<bool>(delegate
+                    {
+                        return GameStateManager.GlobalValues() != null;
+                    }, false);
+            }
+            else if (scene == StartScreenScene)
+            {
+                r.scene = LoadGuard.Scene.StartScreen;
+                if (startMenu == null) startMenu = Find<StartMenuController>();
+                r.launching = startMenu != null && (Launching(startMenu.loadingScreen)
+                    || Launching(LoadMenuScreen(startMenu)));
+            }
+            return r;
+        }
+
+        // Every verb that starts a load or a teardown makes its engine call through
+        // this. An exception here goes back to the client as an error and never reaches
+        // Unity's log, so the crash latch stays down and LoadGuard has to be told.
+        // test_load_guard.py names the engine calls that count and fails on one made
+        // outside this.
+        static void Launch(Action engineCall)
+        {
+            bool threw = true;
+            try
+            {
+                engineCall();
+                threw = false;
+            }
+            finally { loadGuard.Launched(ReadLoad(), threw); }
+        }
+
+        static void TickLoadGuard()
+        {
+            bool loading = CampaignLoading;
+            if (loading || loadGuard.Timeouts == loggedLoadTimeouts) return;
+            loggedLoadTimeouts = loadGuard.Timeouts;
+            Main.Log.Log("WARNING: a campaign load or unload showed no end for "
+                + (int)LoadGuard.BoundSeconds + " s, or for "
+                + (int)LoadGuard.CrashedSeconds + " s after the game's crash handler "
+                + "ran in it, so verbs are served again. The "
+                + "load is stuck or its flags are; restart the game if no campaign and "
+                + "no start screen is up.");
         }
 
         static string Ok(long id, JToken data)
@@ -217,6 +316,16 @@ namespace TerraInvictaMCP
             // campaign, and a crash caught at the main menu would otherwise be invisible
             // to a client whose only other window on it needs one.
             o["crashed"] = Crashed();
+            // A campaign verb answers "no campaign" at the start screen and over a load
+            // that died alike. Only the scene tells the two apart.
+            o["scene"] = ActiveSceneName();
+            // The state the last frame left, not a new step. A client also reads the
+            // key's presence as proof that this DLL has the guard.
+            var guard = new JObject();
+            guard["loading"] = loadGuard.Open;
+            guard["timeouts"] = loadGuard.Timeouts;
+            guard["boundSeconds"] = (int)LoadGuard.BoundSeconds;
+            o["loadGuard"] = guard;
             return o;
         }
 
@@ -447,7 +556,8 @@ namespace TerraInvictaMCP
             o["speed"] = manager.currentSpeedIndex;
             o["paused"] = manager.Paused;
             // Paused is just speed index 0. A blocking prompt freezes time with the
-            // index untouched, so a client polling for progress needs both.
+            // index untouched, so a client polling for progress needs both. A hold
+            // for AI planning sets neither; aiHold below is what reports it.
             o["blocked"] = Blocked(manager);
             o["armed"] = runUntilTarget != null;
             o["run_until"] = runUntilText;
@@ -461,8 +571,9 @@ namespace TerraInvictaMCP
             o["missionPhase"] = MissionPhase();
             // The envelope carries the seconds already; this is the diagnosis
             // that goes with them -- how long since anything called, and which
-            // of the four ways the clock can be still this one is.
+            // of the five ways the clock can be still this one is.
             o["stall"] = StallBlock(manager);
+            o["aiHold"] = AiHold.Block();
             // The same token the envelope carries, on the reply a driver already
             // reads every poll. Null between campaigns.
             o["campaignToken"] = CampaignTokenValue();
@@ -1533,6 +1644,8 @@ namespace TerraInvictaMCP
         // not stop the other from being serviced.
         public static void Tick()
         {
+            try { TickLoadGuard(); }
+            catch (Exception e) { Server.LastError = Note(e); }
             try { TickClockWatch(); }
             catch (Exception e) { Server.LastError = Note(e); }
             try { TickRunUntil(); }
@@ -1852,14 +1965,17 @@ namespace TerraInvictaMCP
 
         // Named from observed movement plus the manager's own flags. `combat`
         // is the SpaceCombat view, where the strategic clock is skipped while
-        // paused and blocked both read normal; `stopped` is a clock that is not
-        // moving with none of the flags set to explain it.
+        // paused and blocked both read normal; `ai_hold` is the engine withholding
+        // time until the AI factions finish the day's planning, with those two
+        // flags normal as well; `stopped` is a clock that is not moving with
+        // nothing here to explain it.
         static string ClockStateName(GameTimeManager manager, float now)
         {
             if (ClockIsMoving(now)) return "running";
             if (Safe<bool>(delegate { return manager.Paused; }, false)) return "paused";
             if (Safe<bool>(delegate { return manager.IsBlocked; }, false)) return "blocked";
             if (InSpaceCombatView()) return "combat";
+            if (AiHold.Active) return "ai_hold";
             return "stopped";
         }
 
@@ -2051,7 +2167,7 @@ namespace TerraInvictaMCP
             // rather than re-read, because the load is asynchronous and the seat
             // is not the new one yet; the tick latches it once the campaign is up.
             ForgetSeat();
-            menu.LoadSaveFilePath(path);
+            Launch(delegate { menu.LoadSaveFilePath(path); });
 
             var o = new JObject();
             o["loading"] = true;
@@ -2312,7 +2428,7 @@ namespace TerraInvictaMCP
             catch (Exception) { o[key] = JValue.CreateNull(); }
         }
 
-        static T Safe<T>(Func<T> read, T fallback)
+        internal static T Safe<T>(Func<T> read, T fallback)
         {
             try { return read(); }
             catch (Exception) { return fallback; }

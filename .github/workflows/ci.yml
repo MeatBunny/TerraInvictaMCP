@@ -81,6 +81,17 @@ jobs:
       - name: unit tests
         run: python -m unittest discover -s server/tests
 
+      # The suite skips the compiled guard tests where mcs or mono is missing,
+      # so one job installs Mono and makes a skip a failure.
+      - name: compiled load guard tests
+        if: matrix.os == 'ubuntu-22.04'
+        env:
+          TI_REQUIRE_GUARD_TESTS: "1"
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y mono-devel
+          python -m unittest discover -s server/tests -p test_load_guard.py
+
       - name: shell scripts parse
         if: runner.os == 'Linux'
         run: |

@@ -12,6 +12,7 @@ set -euo pipefail
 MOD="$(cd "$(dirname "$0")" && pwd)"
 NAME="TerraInvictaMCP"
 DLL="$NAME.dll"
+STAMP="$DLL.game-sha256"   # written by build.sh: the game build the DLL is for
 OUT_DIR="$MOD/release"
 BUILD=1
 
@@ -23,8 +24,9 @@ top-level entry is the folder TerraInvictaMCP/, so it unzips straight into
 Mods/Enabled/. The version comes from ModInfo.json.
   --no-build   package the DLL already in the folder, skipping build.sh
   -h, --help   this message
-In the zip: ModInfo.json, TerraInvictaMCP.dll, README.md, LICENSE, install.sh,
-install.ps1, build.sh, build.ps1, src/, server/*.py, server/tests/*.py and docs/*.md.
+In the zip: ModInfo.json, TerraInvictaMCP.dll, TerraInvictaMCP.dll.game-sha256,
+README.md, LICENSE, install.sh, install.ps1, build.sh, build.ps1, src/,
+server/*.py, server/tests/*.py and docs/*.md.
 Out of it: .git, .gitignore, .gitattributes, .github/, AGENTS.md, SECURITY.md, __pycache__,
 *.cache, the generated modcheck_*.dat caches, and release/ itself. Everything
 shipped is copied by name, so nothing new lands in a release by accident.
@@ -50,6 +52,10 @@ fi
     echo "no $DLL in $MOD after the build -- refusing to package a release" \
         "without it" >&2
     exit 1; }
+[ -s "$MOD/$STAMP" ] || {
+    echo "no $STAMP in $MOD -- the installer needs it to tell which game build" \
+        "the DLL is for; run build.sh" >&2
+    exit 1; }
 
 STAGE="$OUT_DIR/stage"
 ZIP="$OUT_DIR/$NAME-$VERSION.zip"
@@ -57,7 +63,7 @@ rm -rf "$STAGE" "$ZIP"
 mkdir -p "$STAGE/$NAME"
 
 echo "== staging"
-cp "$MOD/ModInfo.json" "$MOD/$DLL" "$MOD/README.md" "$MOD/LICENSE" \
+cp "$MOD/ModInfo.json" "$MOD/$DLL" "$MOD/$STAMP" "$MOD/README.md" "$MOD/LICENSE" \
    "$MOD/install.sh" "$MOD/install.ps1" "$MOD/build.sh" "$MOD/build.ps1" \
    "$STAGE/$NAME/"
 mkdir -p "$STAGE/$NAME/src"
@@ -95,11 +101,12 @@ for f in server/__main__.py docs/PROTOCOL.md src/Verbs.cs; do
 done
 
 # Last thing staged, so it is newer than every other staged file:
-# install.sh/install.ps1 rebuild when any source is newer than the DLL, and a
-# downloaded zip must never turn "unzip and run the installer" into a build on
-# a machine with no compiler. Zip timestamps have 2-second resolution and no
-# sub-second part, so equal mtimes can compare either way after a round trip --
-# push the DLL a full 2 seconds clear rather than matching them.
+# install.sh/install.ps1 rebuild when any source is newer than the DLL, and
+# unzipping a release must not look like a source edit. The installer then
+# builds only when the stamp names another game build than the installed one.
+# Zip timestamps have 2-second resolution and no sub-second part, so equal
+# mtimes can compare either way after a round trip -- push the DLL a full
+# 2 seconds clear rather than matching them.
 touch -d '+2 seconds' "$STAGE/$NAME/$DLL"
 
 echo "== packaging $ZIP"

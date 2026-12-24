@@ -2324,12 +2324,6 @@ namespace TerraInvictaMCP
                 + "tail that threw; nothing will fly on it, and 'after' reports it.";
         }
 
-        // What the trajectory UI asks the planner for: ThrustProfileTool's
-        // GenerateCandidateTrajectories requests 0x40 candidates with no placeholder
-        // trajectories, no stop-on-first-success and a sample multiplier of 1. This verb
-        // repeats that request unchanged.
-        const int TrajectoryRequestSize = 64;
-
         // The loiter BuildSingleTrajectory_Common gives a trajectory that would otherwise
         // launch the instant it is assigned (IL_00fe-IL_0120). A candidate at this floor
         // is the engine's way of saying "leave now", so it is refused rather than
@@ -2347,8 +2341,8 @@ namespace TerraInvictaMCP
         //
         // Two engine calls, in the order the trajectory UI makes them.
         // MasterTransferPlanner.RequestTrajectories builds the candidates and hands them
-        // to the callback synchronously -- all three of its Invoke sites (IL_00e5,
-        // IL_023a, IL_0979) are inside the method, so the array is in hand when it
+        // to the callback synchronously -- all three of its Invoke sites (IL_00e3,
+        // IL_0237, IL_08fb) are inside the method, so the array is in hand when it
         // returns. AssignTrajectory then stores one, and transferAssigned is exactly
         // trajectory != null. LaunchFleet settles it: on a launchTime still in the future
         // it takes its first branch (IL_0000-IL_0084), which drops the transfer-plan
@@ -2364,14 +2358,13 @@ namespace TerraInvictaMCP
         // BuildSingleTrajectory_Common clamps a launch in the past up to assignedTime,
         // which it has just set to Now(), and then at IL_00fe-IL_0120 pushes launchTime a
         // second past it whenever the two are equal and forceImmediateLaunch is false --
-        // which every BuildSingleTrajectory override passes, and the torch solver plans
-        // from Now() itself. So a launch-now candidate arrives as now + 1s, a
-        // "launchTime > now" test passes it, and picking the earliest picks exactly the
-        // one that flies on the first tick. The wait is what separates the two, so the
-        // pick is the largest launchTime - now and the refusal is at the one-second
-        // floor. The only trajectory that launches exactly at assignedTime is
-        // Trajectory_Patched.BuildEmptyTrajectory, for a destination the fleet is already
-        // in, which is refused by identity below.
+        // which every BuildSingleTrajectory override passes. So a launch-now candidate
+        // arrives as now + 1s, a "launchTime > now" test passes it, and picking the
+        // earliest picks exactly the one that flies on the first tick. The wait is what
+        // separates the two, so the pick is the largest launchTime - now and the refusal
+        // is at the one-second floor. The only trajectory that launches exactly at
+        // assignedTime is Trajectory_Patched.BuildEmptyTrajectory, for a destination the
+        // fleet is already in, which is refused by identity below.
         static JToken FleetTransfer(JObject args)
         {
             TISpaceFleetState fleet = Arg<TISpaceFleetState>(args, "fleet");
@@ -2515,10 +2508,15 @@ namespace TerraInvictaMCP
             TransferResult result = null;
             try
             {
+                // What the trajectory UI asks for: no placeholder trajectories, no
+                // stop-on-first-success and a sample multiplier of 1. isPlayer is
+                // passed because it defaults to true, which would plan an AI
+                // faction's fleet under the player's rules.
                 result = MasterTransferPlanner.RequestTrajectories(
-                    fleet, destination, TrajectoryRequestSize,
+                    fleet, destination,
                     delegate(Trajectory[] found) { candidates = found; },
-                    out lowestDV_kps, false, false, 1.0);
+                    out lowestDV_kps, false, false, 1f,
+                    fleet.faction.isActivePlayer);
             }
             catch (Exception e)
             {
@@ -2529,8 +2527,8 @@ namespace TerraInvictaMCP
             }
 
             // Reported, not gated on: RequestTrajectories hands the candidates to the
-            // callback at IL_0979 and only then decides its outcome at IL_097e and
-            // IL_09a3, so a non-Success outcome can arrive alongside real trajectories.
+            // callback at IL_08fb and only then decides its outcome at IL_0900 and
+            // IL_0925, so a non-Success outcome can arrive alongside real trajectories.
             // Those trajectories are what the trajectory UI would offer, and they are
             // what this verb acts on.
             string outcome = Safe<string>(

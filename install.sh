@@ -120,24 +120,47 @@ else
     warn "no Python 3 found -- install python3 (3.7 or newer) and re-run"
 fi
 
-# --- 1. Build the DLL when missing or older than any source file. ----------
+# --- 1. Build the DLL when missing, older than any source file, or built against
+# another game build: a game update can break a DLL compiled against the old one.
+# The builds are compared by hash, because Steam dates the assembly by its
+# download, which says nothing about which build it is. ---
+STAMP="$DLL.game-sha256"   # written by build.sh, shipped in the release zip
+GAME_SHA="$(sha256sum 2>/dev/null < "$M/Assembly-CSharp.dll")" || GAME_SHA=""
+GAME_SHA="${GAME_SHA%% *}"
+built_for() {   # prints same (also when there is no hash to compare), different, or unknown (no stamp)
+    local _sha
+    _sha="$(tr -d '[:space:]' 2>/dev/null < "$STAMP")" || _sha=""
+    if [ -z "$GAME_SHA" ] || [ "$_sha" = "$GAME_SHA" ]; then echo same
+    elif [ -z "$_sha" ]; then echo unknown
+    else echo different; fi
+}
 HAVE_SRC=0
 if [ -d "$MOD/src" ] && [ -n "$(find "$MOD/src" -name '*.cs' -print | head -1)" ]; then
     HAVE_SRC=1
 fi
 if [ "$HAVE_SRC" -eq 1 ] && [ -f "$MOD/build.sh" ]; then
     STALE=1
+    NO_STAMP=0
     if [ -f "$DLL" ] && [ -z "$(find "$MOD/src" -name '*.cs' -newer "$DLL" -print | head -1)" ]; then
-        STALE=0
+        case "$(built_for)" in
+            same)    STALE=0 ;;
+            unknown) NO_STAMP=1 ;;
+        esac
     fi
     if [ "$STALE" -eq 1 ]; then
         BUILD_RC=0
-        TI_ROOT="$TI" bash "$MOD/build.sh" >/dev/null || BUILD_RC=$?
+        BUILD_ERR="$(TI_ROOT="$TI" bash "$MOD/build.sh" 2>&1 >/dev/null)" || BUILD_RC=$?
+        # A missing stamp is the only reason to build here and there is no
+        # compiler: nothing is known to be wrong, so say nothing about it.
+        if [ "$NO_STAMP" -eq 1 ] && [ "$BUILD_RC" -eq 3 ]; then BUILD_ERR=""; fi
+        [ -z "$BUILD_ERR" ] || printf '%s\n' "$BUILD_ERR" >&2
         # Exit 3 is build.sh's "no usable C# compiler here", which is an
         # ordinary state, not a failure: the shipped DLL covers it. Either way
         # build.sh has already explained itself on stderr.
         if [ "$BUILD_RC" -eq 0 ]; then
             did "built $NAME.dll"
+        elif [ "$BUILD_RC" -eq 3 ] && [ "$NO_STAMP" -eq 1 ]; then
+            ok "using existing $NAME.dll"
         elif [ "$BUILD_RC" -eq 3 ] && [ -f "$DLL" ]; then
             ok "using shipped $NAME.dll (no usable C# compiler here -- see above)"
         elif [ "$BUILD_RC" -eq 3 ]; then
@@ -154,6 +177,12 @@ elif [ -f "$DLL" ]; then
     ok "using shipped $NAME.dll (no src/ or build.sh to build from)"
 else
     warn "$NAME.dll missing and nothing to build it from -- the in-game bridge will not load"
+fi
+# Still different here means no rebuild happened, whichever branch above ran.
+if [ -f "$DLL" ] && [ -z "$GAME_SHA" ]; then
+    warn "could not check which game build $NAME.dll is for (needs sha256sum and a readable Assembly-CSharp.dll)"
+elif [ -f "$DLL" ] && [ "$(built_for)" = different ]; then
+    warn "$NAME.dll was built for a different game build and may not work with this one -- install a newer release of the mod if there is one, or build it here with a C# compiler (build.sh)"
 fi
 
 # --- 2. UMM injection ------------------------------------------------------

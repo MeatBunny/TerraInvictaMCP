@@ -850,6 +850,21 @@ class AdvanceStopTest(unittest.TestCase):
         # could clear it.
         self.assertGreaterEqual(len(fake.dismiss_args), 1)
 
+    def test_a_stop_under_an_ai_planning_hold_says_what_to_do_about_it(self):
+        digest, _ = self.run_advance(412.0, state="ai_hold")
+        self.assertEqual(digest["stopReason"], "pause_limit")
+        self.assertIn("state=ai_hold", digest["next"])
+        self.assertEqual(digest["next"].count(compose.AI_HOLD_TEXT), 1)
+
+    def test_the_hold_text_is_not_said_twice(self):
+        compose._note_progress(0, "ai_hold")
+        digest, _ = self.run_advance(412.0, state="ai_hold")
+        self.assertEqual(digest["next"].count(compose.AI_HOLD_TEXT), 1)
+
+    def test_a_stop_on_any_other_state_says_nothing_of_a_hold(self):
+        digest, _ = self.run_advance(412.0, state="blocked")
+        self.assertNotIn(compose.AI_HOLD_TEXT, digest["next"])
+
     def test_a_clock_inside_the_limit_runs_the_call_out_as_before(self):
         digest, _ = self.run_advance(12.0)
         self.assertNotEqual(digest["stopReason"], "pause_limit")

@@ -123,6 +123,28 @@ class VerbError(Exception):
     """The bridge answered ok:false; the message is the bridge's error string."""
 
 
+# The first word of the DLL's refusal while a campaign loads or unloads
+# (LoadGuard.Token in src/LoadGuard.cs).
+LOADING_TOKEN = "campaign_loading"
+
+
+class CampaignLoading(VerbError):
+    """The verb was refused, and not run, because a campaign is loading.
+
+    A subclass of VerbError so every existing handler keeps catching it, and
+    distinct so the ones that would read a refusal as an answer (no campaign,
+    a missing template entry) can tell that nothing was read.
+    """
+
+
+def raise_if_loading(resp):
+    """Raise CampaignLoading when a reply is that refusal."""
+    if not resp.get("ok"):
+        message = str(resp.get("error", ""))
+        if message.startswith(LOADING_TOKEN):
+            raise CampaignLoading(message)
+
+
 def resolve_port(cli_override=None):
     if cli_override is not None:
         return int(cli_override)
@@ -262,6 +284,7 @@ def call(cmd, args=None, timeout=TIMEOUT, port=None):
     """
     resp = send({"id": next(_ids), "cmd": cmd, "args": args or {}},
                 timeout, port)
+    raise_if_loading(resp)
     if not resp.get("ok"):
         message = str(resp.get("error", resp))
         # A stall belongs to a campaign and ends with it. Said explicitly

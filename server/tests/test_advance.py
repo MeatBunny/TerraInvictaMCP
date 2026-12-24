@@ -211,7 +211,11 @@ class FakeBridge:
                  blocked=True, crashed_from=None, timeout_polls=(),
                  dismiss_error=None, combat=None, autopilot=None, saves=None,
                  alert=None, alert_from=None, phase_polls=0, phase_from=None,
-                 phase_key=True, engaged=False, arm_error=None):
+                 phase_key=True, engaged=False, arm_error=None,
+                 time_extra=None):
+        # Extra keys for every query.time reply, the clock's stall block among
+        # them. Empty is a DLL that sends none.
+        self.time_extra = time_extra or {}
         self.dismiss_reply = dismiss_reply
         self.date = datetime.date.fromisoformat(date)
         self.days_per_poll = days_per_poll
@@ -283,6 +287,7 @@ class FakeBridge:
                 reply["missionPhase"] = {
                     "active": self._phase_open(),
                     "prepping": False, "planning": False, "collisions": 0}
+            reply.update(self.time_extra)
             return reply
         if verb == "time.run_until":
             self.run_until_args.append(args)
@@ -924,7 +929,7 @@ class ProgressTest(unittest.TestCase):
         self.assertEqual(compose.INERT_STOPS, frozenset({
             "no_progress", "unknown", "mission_phase", "pause_limit",
             "active_player_moved", "prompts_refused", "bridge_lost",
-            "crashed"}))
+            "crashed", "ai_hold"}))
 
     def test_days_advanced_keeps_the_budget_reason(self):
         # Three polls of the virtual clock, two of which move the date.
@@ -965,6 +970,180 @@ class ProgressTest(unittest.TestCase):
         with mock.patch.object(compose, "bridge", fake):
             compose.advance({"days": 300, "max_seconds": 4})
         self.assertEqual(compose._RUN["zeroCalls"], 0)
+
+
+class AlreadyReachedTest(unittest.TestCase):
+    """A target the clock is already at is a finished run.
+
+    run_until stays armed when a call spends its budget, so the clock can
+    arrive before the caller makes the follow-up call it was told to make.
+    """
+
+    TODAY = "2026-02-03"
+
+    def setUp(self):
+        _no_sleep(self)
+        _fresh_run_state(self)
+
+    def _run(self, args=None, **kw):
+        kw.setdefault("time_extra", {"paused": True, "armed": False,
+                                     "run_until": None})
+        fake = FakeBridge(CLEAR, date=self.TODAY, blocked=False, **kw)
+        with mock.patch.object(compose, "bridge", fake):
+            digest = compose.advance(args or {"until": self.TODAY})
+        return digest, fake
+
+    def test_a_target_equal_to_today_is_reached_with_zero_days(self):
+        digest, _ = self._run()
+        self.assertEqual(digest["stopReason"], "reached")
+        self.assertEqual(digest["daysAdvanced"], 0)
+        self.assertEqual(digest["startDate"], self.TODAY)
+        self.assertEqual(digest["endDate"], self.TODAY)
+        self.assertEqual(digest["targetDate"], self.TODAY)
+        self.assertIn("already at 2026-02-03", digest["next"])
+        self.assertNotIn("no game days passed", digest["next"])
+        self.assertNotIn("not paused", digest["next"])
+
+    def test_it_has_the_keys_of_an_ordinary_reached_digest(self):
+        ordinary, _ = self._run({"days": 1}, days_per_poll=1)
+        self.assertEqual(ordinary["stopReason"], "reached")
+        digest, _ = self._run()
+        self.assertEqual(set(digest), set(ordinary) | {"next"})
+
+    def test_it_does_not_count_toward_the_zero_progress_verdict(self):
+        # More calls than the refusal allows.
+        for _ in range(compose.ZERO_PROGRESS_REFUSE + 1):
+            digest, _ = self._run()
+            self.assertEqual(digest["stopReason"], "reached")
+            self.assertNotIn("consecutiveZeroProgressCalls", digest)
+            self.assertEqual(compose._RUN["zeroCalls"], 0)
+            self.assertEqual(compose._RUN["zeroReasons"], [])
+
+    def test_it_sends_the_bridge_one_clock_read_and_nothing_else(self):
+        # An open mission phase and force=true are the two things that would
+        # otherwise make the entry sequence pause or arm.
+        for kw in ({}, {"phase_polls": 99}):
+            for args in ({"until": self.TODAY},
+                         {"until": self.TODAY, "force": True}):
+                _, fake = self._run(args, **kw)
+                self.assertEqual(fake.calls, ["query.time"])
+
+    def test_a_clock_that_is_still_running_is_named(self):
+        for run_until in (None, "2026-02-09"):
+            digest, fake = self._run(time_extra={
+                "paused": False, "run_until": run_until})
+            self.assertEqual(digest["stopReason"], "reached")
+            self.assertIn("not paused", digest["next"])
+            self.assertEqual(fake.calls, ["query.time"])
+        # Armed at this very date: the engine pauses it on its next tick.
+        digest, _ = self._run(time_extra={
+            "paused": False, "run_until": self.TODAY})
+        self.assertNotIn("not paused", digest["next"])
+
+    def test_a_crashed_game_at_the_target_is_still_a_crash(self):
+        with mock.patch.object(compose, "_recover_from_crash",
+                               return_value="crashed"):
+            digest, _ = self._run(crashed_from=1)
+        self.assertEqual(digest["stopReason"], "crashed")
+
+    def test_a_target_one_day_earlier_is_still_an_error(self):
+        with self.assertRaises(compose.ToolError) as caught:
+            self._run({"until": "2026-02-02"})
+        self.assertEqual(
+            str(caught.exception),
+            "target 2026-02-02 is not after the current date 2026-02-03")
+
+    def test_a_days_count_of_zero_is_still_an_error(self):
+        with self.assertRaises(compose.ToolError):
+            self._run({"days": "0"})
+
+
+def _held(state="ai_hold", **keys):
+    """The query.time keys of a clock held for AI planning."""
+    return dict({"stall": {"seconds": 5.0, "sinceLastVerbSeconds": 0.0,
+                           "state": state, "crawl": False},
+                 "aiHold": {"active": True, "pendingTasks": 1, "todo": 4}},
+                **keys)
+
+
+class AiHoldTest(unittest.TestCase):
+    """A clock held for AI planning is named, and only that clock is.
+
+    The hold sets neither the pause flag nor the block, so without the name a
+    held clock reads as a stop with no cause.
+    """
+
+    def setUp(self):
+        _no_sleep(self)
+        _fresh_run_state(self)
+
+    def _run(self, extra, days_per_poll=0, blocked=False, **kw):
+        fake = FakeBridge(CLEAR, blocked=blocked, days_per_poll=days_per_poll,
+                          time_extra=extra)
+        with mock.patch.object(compose, "bridge", fake):
+            return compose.advance(dict({"days": 300, "max_seconds": 0}, **kw))
+
+    def _observe(self, extra):
+        fake = FakeBridge(CLEAR, blocked=False, time_extra=extra)
+        with mock.patch.object(compose, "bridge", fake):
+            return compose._observe({})
+
+    def test_a_zero_day_budget_stop_under_a_hold_names_the_hold(self):
+        digest = self._run(_held())
+        self.assertEqual(digest["daysAdvanced"], 0)
+        self.assertEqual(digest["stopReason"], "ai_hold")
+        self.assertEqual(digest["consecutiveZeroProgressCalls"], 1)
+        self.assertIn(compose.AI_HOLD_TEXT, digest["next"])
+        self.assertIn("game_stop", digest["next"])
+
+    def test_days_gained_keep_the_budget_reason(self):
+        digest = self._run(_held(), days_per_poll=3, max_seconds=4)
+        self.assertGreater(digest["daysAdvanced"], 0)
+        self.assertEqual(digest["stopReason"], "max_seconds")
+        self.assertNotIn(compose.AI_HOLD_TEXT, digest["next"])
+
+    def test_a_hold_under_a_pause_or_a_block_is_not_named(self):
+        for state in ("paused", "blocked"):
+            with self.subTest(state=state):
+                _fresh_run_state(self)
+                extra = _held(state, paused=state == "paused",
+                              blocked=state == "blocked")
+                self.assertEqual(self._run(extra)["stopReason"],
+                                 "no_progress")
+                self.assertNotIn("holdCause", self._observe(extra))
+
+    def test_a_reply_without_the_block_behaves_as_before(self):
+        stopped = {"stall": _held("stopped")["stall"]}
+        for extra in ({}, stopped, dict(stopped, aiHold=None)):
+            with self.subTest(extra=extra):
+                _fresh_run_state(self)
+                digest = self._run(extra)
+                self.assertEqual(digest["stopReason"], "no_progress")
+                self.assertNotIn(compose.AI_HOLD_TEXT, digest["next"])
+                self.assertNotIn("holdCause", self._observe(extra))
+
+    def test_the_stall_verdict_and_the_refusal_carry_the_hold_text(self):
+        self._run(_held())
+        # The second call stops on something else; the hold is still among the
+        # reasons, so the text stays.
+        second = self._run({})
+        self.assertEqual(second["stopReason"], "no_progress")
+        self.assertIn("appears stalled", second["next"])
+        self.assertIn(compose.AI_HOLD_TEXT, second["next"])
+        with self.assertRaises(compose.ToolError) as caught:
+            self._run(_held())
+        self.assertIn(compose.AI_HOLD_TEXT, str(caught.exception))
+
+    def test_the_refusal_says_nothing_of_a_hold_there_was_not(self):
+        self._run({})
+        self._run({})
+        with self.assertRaises(compose.ToolError) as caught:
+            self._run({})
+        self.assertNotIn(compose.AI_HOLD_TEXT, str(caught.exception))
+
+    def test_observe_names_the_hold(self):
+        self.assertEqual(self._observe(_held())["holdCause"],
+                         compose.AI_HOLD_TEXT)
 
 
 class UnreadablePromptsTest(unittest.TestCase):

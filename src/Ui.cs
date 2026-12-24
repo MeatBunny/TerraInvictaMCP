@@ -974,6 +974,7 @@ namespace TerraInvictaMCP
         }
 
         const string SolarSystemScene = "SolarSystemScene";
+        const string StartScreenScene = "StartScreenScene";
 
         static ViewControl ViewManager()
         {

@@ -208,10 +208,17 @@ def raw_tool(args, progress=None):
 
 
 def modcheck_tool(args, progress=None):
-    return modcheck.run(bridge, mod=args.get("mod"),
-                        check=args.get("check", "all"),
-                        scenario=args.get("scenario"),
-                        verbose=bool(args.get("verbose")))
+    try:
+        return modcheck.run(bridge, mod=args.get("mod"),
+                            check=args.get("check", "all"),
+                            scenario=args.get("scenario"),
+                            verbose=bool(args.get("verbose")))
+    except modcheck.CampaignLoading as e:
+        # Failed rather than waited out: after the load the same check reads
+        # the scenario's resolved set instead of the all-scenario union, which
+        # is a different question from the one that was asked.
+        raise ToolError("modcheck stopped without a verdict, and this is not "
+                        "a finding about any mod. %s" % e)
 
 
 def save_check_tool(args, progress=None):
@@ -236,7 +243,9 @@ def workshop_status_tool(args, progress=None):
 TOOLS = [
     ("observe", compose.observe, True, False,
      "One-call situation report: bridge and mod version, game process, "
-     "campaign loaded, date/speed/paused, blocked flag AND cause, pending "
+     "campaign loaded, date/speed/paused, blocked flag AND cause, holdCause "
+     "when the game holds the clock for AI planning (clears by itself), "
+     "pending "
      "prompt names, combat, player faction. Call it first, and again whenever "
      "unsure; every answer names the next step, including when the game is "
      "down. Also reports the pause limit: a game clock that has not gained "
@@ -280,15 +289,16 @@ TOOLS = [
      "to continue. Returns a digest: date span, prompts answered/dropped, "
      "narrative events answered, combats resolved, stop reason. "
      "A call that ran out its budget having moved ZERO game days and named no "
-     "cause says stopReason no_progress rather than max_seconds, counts "
+     "cause says stopReason no_progress rather than max_seconds (ai_hold when "
+     "the game was holding the clock for AI planning), counts "
      "consecutive such calls across calls, and REFUSES the third in a row "
      "instead of re-arming (force=true runs it anyway, once the cause is "
      "understood). crash_recovered, combat, autopilot_off, "
      "prompts_unreadable, decision and narrative_event hand you something to "
      "do and clear the counter instead; mission_phase, pause_limit, "
-     "active_player_moved, prompts_refused, bridge_lost and a terminal "
+     "active_player_moved, prompts_refused, bridge_lost, ai_hold and a terminal "
      "crashed count toward it, because calling again over any of them changes "
-     "nothing. The reasons themselves: crashed and "
+     "nothing (ai_hold is worth one repeat). The reasons themselves: crashed and "
      "crash_recovered (the game hit its crash handler; the run restarts it "
      "and reloads the newest save once, then stops rather than looping, with "
      "a next that names game_start), combat (a fight the autoresolver will "
@@ -305,7 +315,10 @@ TOOLS = [
      "call advance again), active_player_moved (console setfaction moved "
      "the active-player seat, so the prompt pass refused to answer -- the "
      "digest names the faction to put back with setfaction, then call "
-     "again), bridge_busy and bridge_lost (a stalled main thread and a "
+     "again), ai_hold (no days were gained and at the last reading the game "
+     "was holding the clock for the AI factions' planning -- call advance once "
+     "more, and restart the game only if that call ends in ai_hold again), "
+     "bridge_busy and bridge_lost (a stalled main thread and a "
      "bridge that stopped answering; both name observe as the next step). A "
      "bridge timeout on the per-poll clock read is one lost poll, counted in "
      "lostPolls, not the end of the call -- but %d unanswered in a row end "
@@ -433,10 +446,12 @@ TOOLS = [
      "in still takes the human path, so it posts a begin-combat prompt "
      "nothing clicks and the planner starves behind it -- drive engaged "
      "stretches through advance, which autoresolves, not bare time. "
-     "smart=brutal (the DEFAULT) plays each planning call at Brutal and holds "
-     "game speed at maximum; smart=campaign uses the campaign's own "
-     "difficulty. engage smart=brutal is REFUSED when a game update broke the "
-     "difficulty machinery; engage smart=campaign then. Refuses to engage while "
+     "smart=brutal (the DEFAULT) uses Brutal values for councilor stat "
+     "chasing, the two research shares and the attack-fleet ratio, and the "
+     "campaign's difficulty for everything else; smart=campaign uses "
+     "the campaign's own difficulty. Both hold game speed at maximum. "
+     "engage smart=brutal is REFUSED when a game update broke one of the "
+     "overrides; engage smart=campaign then. Refuses to engage while "
      "the autopilot macro is on. Answer any alert already on screen with "
      "alert_choose BEFORE engaging: an engaged faction is notification-silent "
      "and will not drain it. Everything reverts on release, saves stay "
@@ -856,14 +871,16 @@ TOOLS = [
     ("load_game", compose.load_game, False, True,
      "Load a save by name (works from the main menu -- the hands-off entry "
      "point). Tears the running session down; poll observe until "
-     "campaign=true (20-60s). A bad name returns the save list.",
+     "campaign=true (20-60s). Until then the bridge refuses every read and "
+     "write with campaign_loading. A bad name returns the save list.",
      {"name": s("save name (ti://saves lists them)", req=True),
       "extension": s("which file, when both a .gz and a .json of that name "
                      "exist; omit and the profile's own format wins")}),
     ("campaign_new", compose.campaign_new, False, True,
      "Start a campaign from the main menu; refused while a campaign is loaded "
      "or a load is in flight. Returns loading:true -- poll observe until the "
-     "campaign is up. The tutorial is forced off. options sets the start "
+     "campaign is up; until then the bridge refuses every read and write with "
+     "campaign_loading. The tutorial is forced off. options sets the start "
      "screen's other dropdowns (map size, council count), at most one per "
      "category; query kind=scenarios lists both the scenario dataNames and "
      "those options, by category. Returns the category->dataName map the "
@@ -879,12 +896,13 @@ TOOLS = [
      "campaign is loaded. This is the engine's own exit-to-menu path (the "
      "one behind the options screen's button), so the campaign is UNLOADED "
      "and anything unsaved is gone: save_game first if it matters. Waits "
-     "until the bridge reports no campaign, then campaign_new or load_game "
+     "until the start screen is up, then campaign_new or load_game "
      "answers. save=true also writes the exit save, which the button always "
      "does and this does not, because it always writes to the same path and "
      "would overwrite a player's continue-save on every lap of a scenario "
      "sweep. Any cinematic still on screen is closed first and reported in "
-     "cinematicsClosed. Answers harmlessly with no campaign loaded.",
+     "cinematicsClosed. With no campaign loaded it changes nothing, and its "
+     "note says whether the start screen is up or the game needs a restart.",
      {"save": b("also write the exit save (default false)"),
       "wait": i("seconds to wait for the unload, default 120")}),
     ("prompts", compose.prompts, False, True,
@@ -1191,7 +1209,9 @@ TOOLS = [
     ("modcheck", modcheck_tool, True, False,
      "Acceptance engine for installed mods, returned as structured verdicts "
      "(OK/SHADOWED/MISSING/MISMATCH/DISABLED) with a nextStep per failure. "
-     "Summary by default. Run cross-scenario checks from the main menu. UI "
+     "Summary by default. Run cross-scenario checks from the main menu. While "
+     "a campaign loads, a check that reads the engine stops with "
+     "campaign_loading and no verdict; reach reads disk and can still finish. UI "
      "rendering and balance are out of scope -- screenshot and assets for "
      "those.",
      {"mod": s("drill into one mod by folder name"),

@@ -106,11 +106,15 @@ times.
 
 ### What the installer does
 
-The installer checks the install. If a source file is newer than the DLL,
-it builds the DLL. It checks the UMM injection and reports its state. It
-repairs the injection only in the case that Troubleshooting describes. It
-also registers clients (see Registration) and runs a self-test of the
-server.
+The installer checks the install. It builds the DLL if a source file is newer
+than the DLL, or if the DLL was built for a different build of the game.
+`TerraInvictaMCP.dll.game-sha256` records the game build that the DLL was
+built for. If that file is missing, the installer builds the DLL when it finds
+a compiler. If the game build is different and the installer cannot build the
+DLL, it keeps the DLL and prints a warning. It checks the UMM injection and
+reports its state. It repairs the injection only in the case that
+Troubleshooting describes. It also registers clients (see Registration) and
+runs a self-test of the server.
 
 ## Registration
 
@@ -239,7 +243,8 @@ need them to test your own mods.
 ### Building from source
 
 You need to build the DLL only if you change the in-game part. A clone has
-no DLL, so build one or take it from the release zip. Use `./build.sh` on
+no DLL, so build one, or take `TerraInvictaMCP.dll` and
+`TerraInvictaMCP.dll.game-sha256` from the release zip. Use `./build.sh` on
 Linux, and `build.ps1` on Windows. Run either script with `--help` (`-Help`
 on Windows) to see its requirements and the environment variables that it
 reads.
@@ -268,6 +273,18 @@ argument, and gotcha. This debug call needs no MCP client:
 ```sh
 python3 server --call query.time
 ```
+
+This one runs a whole MCP tool instead of one bridge verb:
+
+```sh
+python3 server --tool advance days=3
+```
+
+It uses the server code on disk, so you can test a change to `server/` without
+reconnecting your client. It prints the tool result as JSON and exits with 0, or
+with 1 when the result is an error. Each run is a new process. So the state that
+a server keeps in memory starts empty every time, for example the zero-progress
+counters of `advance` and the pause-limit history.
 
 Patches are welcome. Open an issue first.
 [docs/CONTRIBUTING.md](docs/CONTRIBUTING.md) has the rules. It also lists

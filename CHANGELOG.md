@@ -3,6 +3,72 @@
 All notable changes to TerraInvictaMCP. Format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Added
+
+- Game version 1.0.65 holds the clock at a day change until the AI factions
+  finish their planning for the day. `query.time` reports it as `aiHold`, with
+  the new `stall.state` value `ai_hold`. `observe` explains it in `holdCause`.
+  `advance` runs through these holds. If a call uses its whole budget and
+  moves no days under one, it reports `stopReason: ai_hold` and names the way
+  out.
+- `python3 server --tool <tool> [k=v ...]` runs one MCP tool call in a fresh
+  process and prints the result as JSON. A running MCP server cannot reload its
+  own Python, so this is the way to run the tools from the code on disk. State
+  that a server keeps in memory, such as the zero-progress counters of
+  `advance`, starts empty on every run.
+
+### Fixed
+
+- A request that arrived while a campaign was loading could crash the game. For
+  example, `modcheck` or `template` could run as `campaign_new` was creating the
+  campaign. The bridge now refuses every verb except `ping`, `version` and
+  `verbs` during a load, with an error that opens with `campaign_loading`.
+  `observe` reports `campaignLoading: true`, and a `modcheck` check that reads
+  the engine stops without a verdict. `version` reports the guard as
+  `loadGuard`, and `selftest` says when the DLL has none.
+- `observe` and `main_menu` said that the main menu was up whenever no campaign
+  answered, which includes a load that died in the campaign scene. They now say
+  it only when the start screen is up. After a load that did not finish, they say
+  to restart the game. `version` reports the active scene as `scene`.
+- Update the server and the DLL together for this fix. A server older than this
+  change, paired with this DLL, reads the refusal as "no campaign" in
+  `main_menu`, fails `campaign_new` at once, and reports refused `modcheck`
+  entries as missing. The version match in `selftest` cannot show this pairing
+  until the next release raises the version.
+- `ai_autopilot` could crash the game on 1.0.65 when it released while the AI
+  factions were planning. The planner's faction list could shrink under a
+  planning pass, and the pass then read past its end. The pass now ends and
+  planning restarts at a later day change.
+- `ai_autopilot` engaged or released during such a clock hold starts another
+  planning pass, so that the hold cannot be left with tasks that nothing runs.
+- `advance until=<date>` failed with "target is not after the current date" when
+  the clock was already at that date. This happened when a call used its time
+  budget and the armed run arrived before the next call. It now returns
+  `stopReason: reached` with zero days and leaves the clock alone. An earlier
+  date is still an error.
+
+### Changed
+
+- `ai_autopilot` with `smart=brutal`, the default, plays differently. It used
+  to set the campaign's difficulty to Brutal while parts of the planner ran.
+  Other factions could read that value. The research weights came from Brutal's
+  passive share, but the income credited toward global research came from the
+  campaign's shares. It now leaves the difficulty alone
+  and gives your faction the Brutal value of four parameters: councilor stat
+  chasing, the passive and active research shares, and the attack fleet ratio.
+  Nations, armies, goal review and war de-escalation now use the campaign's
+  difficulty. Mission planning, which usually did, now always does.
+- `ai_autopilot action=status` reports `brutalOverrides`, a count per parameter
+  of how many times the override was applied since engage. `difficultyWindows`
+  now means that every override is in place.
+
+### Removed
+
+- The `difficultySetter` key of the same status reply, because nothing sets the
+  difficulty any more.
+
 ## [0.2.0] - 2026-09-14
 
 This release trims the project and adds a handful of tools. The existing tools

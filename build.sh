@@ -18,6 +18,8 @@ usage() {
 usage: build.sh [-h|--help]
 Compiles every .cs under src/ into TerraInvictaMCP.dll, written next to this
 script (Mods/Enabled/TerraInvictaMCP/), which is where the game loads it from.
+Writes TerraInvictaMCP.dll.game-sha256 beside it: the SHA-256 of the game's
+Assembly-CSharp.dll it compiled against, which the installer compares.
 Restart the game to pick up a new build.
   -h, --help   this message
 Requirements:
@@ -76,7 +78,7 @@ REFS=(
     UnityModManager/UnityModManager.dll
     UnityModManager/0Harmony.dll
 )
-ARGS=(-target:library -nostdlib -noconfig "-out:$OUT")
+ARGS=(-target:library -nostdlib -noconfig)
 MISSING=()
 for r in "${REFS[@]}"; do
     [ -f "$M/$r" ] || MISSING+=("$M/$r")
@@ -91,5 +93,30 @@ fi
 mapfile -t SRC < <(find "$MOD/src" -name '*.cs' | sort)
 [ "${#SRC[@]}" -gt 0 ] || { echo "no .cs under $MOD/src" >&2; exit 2; }
 
-mcs "${ARGS[@]}" "${SRC[@]}"
+# Compiled in a temporary directory and moved into place only on success, so a
+# build that fails at any point, a full disk included, leaves the DLL and its
+# stamp as they were. The directory is inside the mod folder so that the move is
+# a rename on one filesystem. The file keeps its final name because the compiler
+# takes the assembly name from it.
+TMP="$(mktemp -d "$MOD/.build.XXXXXX")"
+trap 'rm -rf "$TMP"' EXIT
+NEW="$TMP/${OUT##*/}"
+
+# Hashed before the compile: a game update that lands mid-compile then leaves a
+# stamp that does not match the installed game, so the installer builds again.
+GAME_SHA=""
+if command -v sha256sum >/dev/null 2>&1; then
+    GAME_SHA="$(sha256sum < "$M/Assembly-CSharp.dll")"
+    printf '%s\n' "${GAME_SHA%% *}" > "$NEW.game-sha256"
+fi
+mcs "${ARGS[@]}" "-out:$NEW" "${SRC[@]}"
+if [ -n "$GAME_SHA" ]; then
+    mv -f "$NEW" "$OUT"
+    mv -f "$NEW.game-sha256" "$OUT.game-sha256"
+else
+    # The old stamp describes the old DLL, so it must not outlive it.
+    rm -f "$OUT.game-sha256"
+    mv -f "$NEW" "$OUT"
+    echo "no sha256sum on PATH: the DLL has no record of the game build it is for"
+fi
 echo "Built: $(ls -la "$OUT")"

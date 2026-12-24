@@ -77,7 +77,7 @@ namespace TerraInvictaMCP
 
             // Same call the "start campaign" button makes: default campaign options, then
             // the scene load that builds the new gamestate.
-            menu.OnLaunchLongCampaignClicked();
+            Launch(menu.OnLaunchLongCampaignClicked);
             return o;
         }
 
@@ -125,8 +125,15 @@ namespace TerraInvictaMCP
             {
                 o["returning"] = false;
                 o["campaign"] = false;
-                o["note"] = "no campaign is loaded; the main menu is already up "
-                    + "or a load is still in flight. campaign.new answers from here";
+                string scene = ActiveSceneName();
+                o["note"] = scene == StartScreenScene
+                    ? "no campaign is loaded and the start screen is up; campaign.new "
+                        + "answers from here"
+                    : scene == SolarSystemScene
+                    ? "no campaign is usable: the campaign scene is up, and the last "
+                        + "load or unload in it did not finish. Restart the game"
+                    : "no campaign is loaded and the start screen is not up. A game "
+                        + "that has just started is still on its way there";
                 return o;
             }
 
@@ -208,7 +215,7 @@ namespace TerraInvictaMCP
             }
             else o["optionsScreenClosed"] = false;
 
-            views.GotoView(ViewType.MainMenu);
+            Launch(delegate { views.GotoView(ViewType.MainMenu); });
 
             o["returning"] = true;
             o["campaign"] = true;

@@ -545,6 +545,19 @@ class LocaleTest(_fixtures.ModcheckTestCase):
         self.assertEqual(result["summary"]["engine"], "in-engine")
         return result
 
+    def named_nation_mod(self):
+        """A class vanilla names and never describes, and a mod that adds two
+        entries to it under one alias."""
+        cls = "TINationTemplate"
+        self.write_vanilla(cls + ".json", [{"dataName": "FRA"}])
+        _fixtures.write_raw(
+            os.path.join(self.root, "TerraInvicta_Data", "StreamingAssets",
+                         "Localization", "en", cls + ".en"),
+            cls + ".displayName.FRA=France\n")
+        self.add_mod("Nations", files={cls + ".json": [
+            {"dataName": "2003_PRA", "localizationAlias": "PRA"},
+            {"dataName": "1962_PRA", "localizationAlias": "PRA"}]})
+
     def localize_calls(self):
         return [c["args"]["keys"] for c in self.bridge.calls
                 if c["cmd"] == "query.localize"]
@@ -674,6 +687,85 @@ class LocaleTest(_fixtures.ModcheckTestCase):
         self.assertEqual(kinds(online["warnings"]), ["missingKey"])
         self.assertEqual(online["warnings"][0]["key"],
                          "TIOrgTemplate.description.Org_New")
+
+    def test_online_a_class_vanilla_never_describes_needs_no_description(self):
+        # Vanilla names every nation and describes none. The displayName is
+        # still required. Two entries under one alias read the same key, which
+        # is one finding that names both.
+        cls = "TINationTemplate"
+        self.named_nation_mod()
+        named = self.online_locale(LocalizeBridge(
+            found=[cls + ".displayName.PRA"], fell_back=()))
+        self.assertEqual(named["verdicts"], [])
+        self.assertEqual(named["warnings"], [])
+        self.assertEqual(named["summary"]["keysChecked"], 2)
+        unnamed = self.online_locale(LocalizeBridge(fell_back=()))
+        self.assertEqual([v["key"] for v in unnamed["verdicts"]],
+                         [cls + ".displayName.PRA"])
+        self.assertEqual(unnamed["verdicts"][0]["entries"],
+                         ["1962_PRA", "2003_PRA"])
+        self.assertEqual(unnamed["warnings"], [])
+        offline = check(self.run_modcheck(check="locale"), "locale")
+        self.assertEqual([v["key"] for v in offline["verdicts"]],
+                         [cls + ".displayName.PRA"])
+        self.assertEqual(offline["verdicts"][0]["entries"],
+                         ["1962_PRA", "2003_PRA"])
+
+    def test_online_a_fallen_back_description_follows_the_class(self):
+        # The engine never reads a nation's description, so one that exists in
+        # English only is no translation gap. The displayName still is.
+        self.named_nation_mod()
+        nation = self.online_locale(LocalizeBridge())
+        self.assertEqual(kinds(nation["verdicts"]), ["fellBack"])
+        self.assertEqual(nation["warnings"], [])
+
+    def test_online_a_fallen_back_description_warns_on_a_described_class(self):
+        # Neither an existing entry nor a class exempt from missing keys hides
+        # a translation gap: Org_Alpha is vanilla's, and vanilla names only
+        # half its mining profiles.
+        self.add_mod("Gaps", files={
+            "TIOrgTemplate.json": [{"dataName": "Org_Alpha", "tier": 2}],
+            "TIMiningProfileTemplate.json": [{"dataName": "Mine_New"}]})
+        gaps = self.online_locale(LocalizeBridge())
+        self.assertEqual([w["key"] for w in gaps["warnings"]],
+                         ["TIMiningProfileTemplate.description.Mine_New",
+                          "TIOrgTemplate.description.Org_Alpha"])
+        self.assertEqual(kinds(gaps["warnings"]), ["fellBack"] * 2)
+
+    def test_dlc_text_is_read_from_every_scenario_folder(self):
+        # One folder per scenario under the language, whatever it is called.
+        cls = "TINationTemplate"
+        self.named_nation_mod()
+        for folder, line in (("First Scenario", ".displayName.PRA=PRA"),
+                             ("Later One", ".description.FRA=A nation.")):
+            path = os.path.join(modcheck.DLC_DIR, "Pack", "Localization",
+                                "en", folder)
+            os.makedirs(path)
+            _fixtures.write_raw(os.path.join(path, cls + ".en"),
+                                cls + line + "\n")
+        offline = check(self.run_modcheck(check="locale"), "locale")
+        self.assertEqual(offline["summary"]["mods"], ["Nations"])
+        self.assertEqual(offline["verdicts"], [])
+        online = self.online_locale(LocalizeBridge(
+            found=[cls + ".displayName.PRA"], fell_back=()))
+        self.assertEqual([w["key"] for w in online["warnings"]],
+                         [cls + ".description.PRA"])
+
+    def test_online_one_vanilla_description_makes_the_class_need_them(self):
+        cls = "TINationTemplate"
+        self.write_vanilla(cls + ".json", [{"dataName": "FRA"},
+                                           {"dataName": "DEU"}])
+        _fixtures.write_raw(
+            os.path.join(self.root, "TerraInvicta_Data", "StreamingAssets",
+                         "Localization", "en", cls + ".en"),
+            "%s.displayName.FRA=France\n%s.displayName.DEU=Germany\n"
+            "%s.description.FRA=A nation.\n" % (cls, cls, cls))
+        self.add_mod("Nations", files={cls + ".json": [{"dataName": "PRA"}]})
+        online = self.online_locale(LocalizeBridge(
+            found=[cls + ".displayName.PRA"], fell_back=()))
+        self.assertEqual(online["verdicts"], [])
+        self.assertEqual([w["key"] for w in online["warnings"]],
+                         [cls + ".description.PRA"])
 
     def test_online_a_key_found_nowhere_on_an_exempt_class_is_nothing(self):
         # Vanilla ships no key for half its mining profiles, so a new one

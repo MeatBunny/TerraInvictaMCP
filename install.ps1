@@ -134,7 +134,23 @@ if ($PyExe) {
 $PyCmdArgs = @(@($RunArgs) + @($Server))
 $PyDisplay = (@($RunExe) + $RunArgs | Where-Object { $_ }) -join " "
 
-# --- 1. Build the DLL when missing or older than any source file. ----------
+# --- 1. Build the DLL when missing, older than any source file, or built against
+# another game build: a game update can break a DLL compiled against the old one.
+# The builds are compared by hash, because Steam dates the assembly by its
+# download, which says nothing about which build it is. ---
+$Stamp   = "$Dll.game-sha256"   # written by build.ps1, shipped in the release zip
+$Asm     = Join-Path $M "Assembly-CSharp.dll"
+function Get-Sha($Path) {   # empty when there is no hash to be had
+    try { (Get-FileHash -LiteralPath $Path -Algorithm SHA256 -ErrorAction Stop).Hash } catch { "" }
+}
+$GameSha = Get-Sha $Asm
+function Get-BuiltFor {   # same (also when there is no hash to compare), different, or unknown (no stamp)
+    $Sha = ""
+    if (Test-Path $Stamp) { $Sha = "$(Get-Content -LiteralPath $Stamp)".Trim() }
+    if (-not $GameSha -or $Sha -eq $GameSha) { return "same" }   # -eq ignores case
+    if (-not $Sha) { return "unknown" }
+    return "different"
+}
 $Build   = Join-Path $Mod "build.ps1"
 $SrcDir  = Join-Path $Mod "src"
 $SrcAll  = @()
@@ -142,9 +158,15 @@ if (Test-Path $SrcDir) { $SrcAll = @(Get-ChildItem $SrcDir -Filter *.cs -Recurse
 $PsExe   = if ($PSVersionTable.PSEdition -eq "Core") { "pwsh" } else { "powershell" }
 if ($SrcAll.Count -gt 0 -and (Test-Path $Build)) {
     $Stale = $true
+    $NoStamp = $false
     if (Test-Path $Dll) {
         $DllTime = (Get-Item $Dll).LastWriteTime
         $Stale = [bool](@($SrcAll | Where-Object { $_.LastWriteTime -gt $DllTime }).Count)
+        if (-not $Stale) {
+            $BuiltFor = Get-BuiltFor
+            $Stale    = $BuiltFor -ne "same"
+            $NoStamp  = $BuiltFor -eq "unknown"
+        }
     }
     if ($Stale) {
         $PrevRoot = $env:TI_ROOT
@@ -154,6 +176,10 @@ if ($SrcAll.Count -gt 0 -and (Test-Path $Build)) {
         $env:TI_ROOT = $PrevRoot
         if ($BuildRc -eq 0) {
             Did "built $Name.dll"
+        } elseif ($BuildRc -eq 3 -and $NoStamp) {
+            # A missing stamp is the only reason to build here and there is no
+            # compiler: nothing is known to be wrong, so say nothing about it.
+            Ok "using existing $Name.dll"
         } else {
             # Exit 3 is build.ps1's "no usable C# compiler here", which is an
             # ordinary state on a stock Windows box, not a failure: the shipped
@@ -176,6 +202,12 @@ if ($SrcAll.Count -gt 0 -and (Test-Path $Build)) {
 } else {
     Warn "$Name.dll missing and nothing to build it from -- the in-game bridge will not load"
 }
+# Still different here means no rebuild happened, whichever branch above ran.
+if ((Test-Path $Dll) -and -not $GameSha) {
+    Warn "could not check which game build $Name.dll is for (needs Get-FileHash and a readable Assembly-CSharp.dll)"
+} elseif ((Test-Path $Dll) -and (Get-BuiltFor) -eq "different") {
+    Warn "$Name.dll was built for a different game build and may not work with this one -- install a newer release of the mod if there is one, or build it here with a C# compiler (build.ps1)"
+}
 
 # --- 2. UMM injection ------------------------------------------------------
 # A game update that replaces UnityEngine.UIModule.dll reverts the injection,
@@ -189,7 +221,11 @@ if ($SrcAll.Count -gt 0 -and (Test-Path $Build)) {
 $Ui   = Join-Path $M "UnityEngine.UIModule.dll"
 $Orig = "$Ui.original_"
 if (Test-Path $Orig) {
-    if ((Get-FileHash $Ui -Algorithm SHA256).Hash -eq (Get-FileHash $Orig -Algorithm SHA256).Hash) {
+    $UiSha   = Get-Sha $Ui
+    $OrigSha = Get-Sha $Orig
+    if (-not $UiSha -or -not $OrigSha) {
+        Warn "could not check the UMM injection (needs Get-FileHash and a readable UnityEngine.UIModule.dll)"
+    } elseif ($UiSha -eq $OrigSha) {
         Warn "UMM injection reverted by a game update -- re-run the Unity Mod Manager installer, pick Terra Invicta, click Install, then relaunch the game"
     } else {
         Ok "UMM injection present"

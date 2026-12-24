@@ -227,5 +227,60 @@ class HandleCallTest(unittest.TestCase):
         self.assertEqual(seen["args"], {})
 
 
+class DebugToolTest(StdioTestCase):
+    """`--tool` is one tools/call from the shell: the same dispatcher, the
+    arguments --call takes, and an exit status a script can test."""
+
+    def run_tool(self, argv, handler):
+        seen = []
+
+        def record(args, progress=None):
+            seen.append(args)
+            return handler()
+
+        with mock.patch.dict(tools.BY_NAME, {"fake_tool": record}), \
+                mock.patch.dict(tools.READ_ONLY, {"fake_tool": True}), \
+                mock.patch.object(compose, "bridge",
+                                  _offline.DispatchBridge()), \
+                mock.patch.object(sys, "stderr", io.StringIO()):
+            status = srv.debug_tool(argv)
+        return status, seen
+
+    def test_arguments_parse_as_json_and_fall_back_to_strings(self):
+        status, seen = self.run_tool(
+            ["fake_tool", "days=3", "force=true", "name=a=b", "ids=[1,2]",
+             "until=2070-01-01"], lambda: {"ok": True})
+        self.assertEqual(status, 0)
+        self.assertEqual(seen, [{"days": 3, "force": True, "name": "a=b",
+                                 "ids": [1, 2], "until": "2070-01-01"}])
+        result = json.loads(self.out.getvalue())
+        self.assertEqual(json.loads(result["content"][0]["text"]),
+                         {"ok": True})
+
+    def test_an_error_result_and_a_raise_both_exit_nonzero(self):
+        def refuse():
+            raise compose.ToolError("no")
+
+        def crash():
+            raise RuntimeError("no")
+
+        for handler in (refuse, crash, lambda: {"_failed": True}):
+            with self.subTest(handler=handler):
+                self.out.truncate(0)
+                self.out.seek(0)
+                self.assertEqual(self.run_tool(["fake_tool"], handler)[0], 1)
+                self.assertIs(json.loads(self.out.getvalue())["isError"], True)
+
+    def test_an_unknown_tool_exits_nonzero(self):
+        self.assertEqual(self.run_tool(["no_such_tool"], dict)[0], 1)
+
+    def test_a_usage_error_runs_nothing(self):
+        for argv in ([], ["--help"], ["fake_tool", "days"]):
+            with self.subTest(argv=argv):
+                status, seen = self.run_tool(argv, dict)
+                self.assertEqual((status, seen), (2, []))
+        self.assertEqual(self.out.getvalue(), "")
+
+
 if __name__ == "__main__":
     unittest.main()

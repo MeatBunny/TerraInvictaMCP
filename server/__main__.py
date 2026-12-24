@@ -8,6 +8,10 @@ print the reply, exit:
   python3 server --call <verb> [k=v ...]     (values parsed as JSON when
                                               possible, else strings)
 
+One tool call from the code on disk, in a fresh process -- a running server
+cannot reload its own Python:
+  python3 server --tool <tool> [k=v ...]     (same argument parsing)
+
 Transport: newline-delimited JSON-RPC 2.0 on stdin/stdout. Each tool call
 opens a TCP connection to the bridge (127.0.0.1:17470) inside the running
 game; a dead bridge yields a tool error naming the next step, never a crash.
@@ -76,7 +80,9 @@ the clock, and it names the next call.
 
 The blocked-clock model: pending prompts, open alerts, modal screens, and
 unresolved combat FREEZE the strategy clock -- no time passes at any speed
-until they are cleared. A "hung" run is a blocked run. `advance` owns the
+until they are cleared. The game also holds the clock for a moment while AI
+factions finish the day's planning; that clears by itself. A "hung" run is
+almost always a blocked run (the playbook has the full model). `advance` owns the
 unattended loop (max speed, run_until, neutral prompt dismissal, combat
 autoresolve) and returns early with the alert text and options when a real
 decision blocks; decide with `alert_choose`, then call `advance` again. It
@@ -221,24 +227,51 @@ usage: python3 server                          MCP stdio server (the product)
        python3 server --call <verb> [k=v ...]  one bridge request, print the
                                                reply, exit (values parsed as
                                                JSON when possible)
+       python3 server --tool <tool> [k=v ...]  one MCP tool call through the
+                                               code on disk, print the
+                                               tools/call result as JSON, exit
+                                               0, or 1 when it is an error
+
+Each --tool run is a new process, so per-process state starts empty on every
+run: the zero-progress counters of advance, the pause-limit history and a limit
+set with set_pause_limit.
 """
 
 
-def debug_call(argv):
+def parse_call(argv):
+    """(name, args) from `<name> [k=v ...]`, or None once the usage error is
+    written."""
     if not argv or argv[0] in ("-h", "--help"):
         sys.stderr.write(USAGE)
-        return 2
-    verb = argv[0]
+        return None
     args = {}
     for pair in argv[1:]:
         if "=" not in pair:
             sys.stderr.write("bad argument %r (want k=v)\n" % pair)
-            return 2
+            return None
         key, value = pair.split("=", 1)
         try:
             args[key] = json.loads(value)
         except json.JSONDecodeError:
             args[key] = value
+    return argv[0], args
+
+
+def debug_tool(argv):
+    parsed = parse_call(argv)
+    if parsed is None:
+        return 2
+    # What handle() calls for a tools/call request.
+    result = tools.handle_call(*parsed)
+    print(json.dumps(result, indent=2))
+    return 1 if result.get("isError") else 0
+
+
+def debug_call(argv):
+    parsed = parse_call(argv)
+    if parsed is None:
+        return 2
+    verb, args = parsed
     try:
         resp = bridge.send({"id": 1, "cmd": verb, "args": args})
     except bridge.BridgeError as e:
@@ -254,6 +287,8 @@ def debug_call(argv):
 if __name__ == "__main__":
     if len(sys.argv) > 1 and sys.argv[1] == "--call":
         sys.exit(debug_call(sys.argv[2:]))
+    if len(sys.argv) > 1 and sys.argv[1] == "--tool":
+        sys.exit(debug_tool(sys.argv[2:]))
     if len(sys.argv) > 1:
         sys.stderr.write(USAGE)
         sys.exit(0 if sys.argv[1] in ("-h", "--help") else 2)

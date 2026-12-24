@@ -1,6 +1,8 @@
 # Build output (install.sh), Mod Manager runtime state, and generated caches
 *.dll
 *.dll.*.cache
+*.dll.game-sha256
+.build.*/
 Settings.xml
 __pycache__/
 server/modcheck_baseline.dat

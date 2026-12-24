@@ -54,6 +54,17 @@ Pending prompts, open alert boxes, modal screens, and unresolved combat
 freeze the strategy clock. No game time passes until all of them are gone.
 A run that hangs is almost always blocked. `observe` reports the cause.
 
+A fifth cause clears by itself. Game version 1.0.65 also holds the clock at a
+day change until the AI factions finish their planning for the day.
+Early in a campaign, a hold lasts a fraction of a second. The pause flag and
+the `blocked` flag both stay false, and there is no prompt to answer. A hold
+that lasts longer than a second shows in `observe` as `stall.state: ai_hold`
+with a `holdCause` line. Do not act on it: `advance` runs through it. Nothing
+was measured late in a campaign, so a longer hold there is not proof of a fault.
+If `advance` stops on `ai_hold`, call it once more. Restart the game with
+`game_stop`, then `game_start load=<save>`, only if that call ends in `ai_hold`
+again.
+
 `advance` owns the unattended loop. It handles max speed, `run_until`,
 prompt dismissal, and combat autoresolve. By default it answers only prompts
 with a neutral answer. When a real decision blocks the clock, it returns early
@@ -125,7 +136,12 @@ Each bound counts polls instead of minutes, and each is shorter than the limit.
 When `advance` meets one of these holds, it returns `decision`,
 `narrative_event`, `combat`, `mission_phase` or `prompts_unreadable`. It also
 returns a `next` that tells you what to do. `pause_limit` never fires on these
-holds. Inside a call, the hold reports a blocked clock, and the limit does not.
+holds. Inside a call, the hold names its own cause, and the limit does not.
+The hold for AI planning (see "The blocked clock") has no such bound, because it
+clears by itself. If a call uses its whole budget, gains no days, and reads the
+hold as active at its last reading, `advance` returns `ai_hold`. If a hold
+outlasts the pause limit, `pause_limit` can come first, with `ai_hold` as the
+state in its banner and the same advice in `next`.
 Expect the limit on a stall that nothing recognizes. That stall is a clock that
 stays stopped between calls while an agent builds fixtures, thinks, or waits for
 something that will not come.
@@ -150,10 +166,15 @@ is always visible.
 **Read `daysAdvanced` before you read `next`.** Every digest ends with an
 instruction to call again. If the last call did not move the clock, do not obey
 that instruction. A call that moved zero days reports `stopReason: no_progress`
-instead of `max_seconds`. `advance` counts consecutive calls that moved no days.
+instead of `max_seconds`, or `ai_hold` if the game was holding the clock for AI
+planning. `advance` counts consecutive calls that moved no days.
 The second such call says that the run appears stalled and names what to look
 at. The third is refused outright and is not re-armed. When you know why the
 clock is not moving, `force=true` runs the call anyway.
+
+The exception is `stopReason: reached` with zero days. It means that the clock
+was already at the `until` date, for example because an armed `run_until` arrived
+between two calls. That call does not touch the clock and does not count.
 
 ## Stop reasons
 
@@ -214,18 +235,26 @@ These stop reasons do not mean "ask for more time":
   an `ai_autopilot` engagement, no hold occurs. The mod's own guard defers a
   colliding tick instead.
 
+- **`ai_hold`** -- the call used its whole budget, moved no days, and at its
+  last reading the game was holding the clock for AI planning. It does not say
+  that one hold lasted the whole budget. Call `advance` once more. Restart the
+  game only if that call ends in `ai_hold` again: `game_stop`, then
+  `game_start load=<the newest save of the run>`.
+
 Most of those stop reasons give you something to do and do not count toward
-the stall refusal. Six do count: `mission_phase`, `pause_limit`,
-`active_player_moved`, `prompts_refused`, `bridge_lost` and a terminal
-`crashed`. A call that used up its budget and did nothing at all also counts.
+the stall refusal. Seven do count: `mission_phase`, `pause_limit`,
+`active_player_moved`, `prompts_refused`, `bridge_lost`, `ai_hold` and a
+terminal `crashed`. A call that used up its budget and did nothing at all also counts.
 Each of these means that nobody drives the game: `mission_phase` is a phase
 that nothing here can close, `pause_limit` is a clock that does not move for
 minutes, `active_player_moved` and `prompts_refused` are a pass that will not
 run until the seat changes, `bridge_lost` is a bridge that does not answer,
+`ai_hold` is a call that gained no days and ended under a hold for AI planning,
 and a terminal `crashed` is a game that crashed again after its restart. If
 you call again over any of them without a change, you make the loop that the
-refusal exists to break. `crash_recovered` is the opposite case and clears the
-counter. The game came back, and the next call has a live game to run.
+refusal exists to break. The one exception is a single repeat after `ai_hold`.
+`crash_recovered` is the opposite case and clears the counter. The game came
+back, and the next call has a live game to run.
 
 A bridge timeout during the loop is one lost poll, counted in `lostPolls`. It
 does not end the call. Five timeouts in a row end the call as `bridge_lost`.
@@ -410,10 +439,19 @@ being yours, release the engagement.
 - The faction stops getting notifications, like every AI faction. If an alert
   is on screen when you engage, the engagement does not drain it. Answer it
   with `alert_choose` first (a game restart also clears it).
-- `smart=brutal` is the default. It changes the difficulty to Brutal during
-  each planning call and holds game speed at maximum. Thus an unattended run
-  gets as far as it can. For pace, `give_resources` and `grant` do more than
-  the difficulty swap does.
+- `smart=brutal` is the default. It gives your faction the Brutal value of four
+  planning parameters: how hard daily councilor management chases stats, the
+  passive research share, the active research share, and the strength ratio
+  that limits attack fleets. Everything else reads the campaign's difficulty:
+  mission odds, nations, armies, space construction and all other fleet
+  planning. The campaign's difficulty itself never changes.
+- What `smart=brutal` changes depends on the campaign. On Veteran only the
+  passive research share differs. On Normal both research shares and the attack
+  ratio differ. On Forgiving all four differ. On Brutal nothing changes.
+  `status` counts under `brutalOverrides` how many times each override was
+  applied since engage. A count rises even where the two values are equal.
+- With either `smart` value, the engagement holds game speed at maximum. For
+  pace, `give_resources` and `grant` do more than `smart=brutal` does.
 - The engagement has side effects, and the release reverts all of them. Steam
   achievements do not unlock. Mission resolution treats the faction as AI for
   the difficulty modifier (zero at Normal). Other AI factions become uniformly
@@ -422,14 +460,15 @@ being yours, release the engagement.
   a save taken while engaged loads with the faction back under your control.
   If the campaign changes under the engagement, the engagement releases
   itself.
-- The clock never pauses while engaged. The engagement's own tick resumes the
+- The clock never stays paused while engaged. The engagement's own tick resumes the
   game's phase-start pauses a frame later (`status` counts them as
   `resumedPauses`). When a semimonthly mission-phase tick would land while the
   previous phase's machinery is still busy, the engagement skips that tick, and
   no collision occurs (`deferredPhaseTicks`). A steady climb in that count means
   that planning outruns the phase period. That is harmless. Only the pauses that
   you ask for through the time tools stay: pause, speed 0, or a fired
-  `run_until`.
+  `run_until`. The short hold for AI planning at a day change still happens,
+  because it is not a pause.
 - The two never run together. The macro plays the faction itself, so `engage`
   refuses while `autopilot` is on.
 
@@ -443,12 +482,22 @@ Prompts still freeze the clock. `advance` automates this loop.
 
 - `load_game` works from the main menu and tears the session down while it
   loads. Poll `observe` until `campaign: true` (20-60s).
+- While a campaign loads or unloads, the bridge refuses every read and write
+  with an error that opens with `campaign_loading`, because a template
+  read in that window can crash campaign creation. `observe` reports
+  `campaignLoading: true`. Retry `observe` until that key is gone. After a
+  load it then reports `campaign: true`, and after a return to the menu it
+  reports the main menu. After a load that died it reports that no campaign is
+  usable. Then restart the game with `game_stop` and `game_start`, and do not
+  run `modcheck` or `template` first. A crash during a load keeps the refusal up
+  for as much as 120 seconds more. A `modcheck` check that reads the engine stops
+  without a verdict, and that is not a finding about a mod.
 - `main_menu` is the way back. It unloads the loaded campaign and returns to the
   start screen in the same process. Thus a second scenario does not need a
   `game_stop` and a `game_start`. It uses the engine's own exit-to-menu path.
   The campaign is gone, and so is anything unsaved. If unsaved state matters,
-  run `save_game` first. The tool waits until the bridge reports no campaign
-  before it returns. The exit save is opt-in (`save=true`), because the game's
+  run `save_game` first. The tool waits until the start screen is up before it
+  returns. The exit save is opt-in (`save=true`), because the game's
   exit button always saves to the same path. With the exit save on, a scenario
   sweep would overwrite a player's continue-save on every lap. `main_menu`
   closes any running cinematic first and reports it in `cinematicsClosed`.
@@ -522,7 +571,9 @@ a screen, restore the faction that the refusal's `seatedFaction` field names.
 The game's screen is view-only for agents. The verbs below are the sanctioned
 way to read it. `screenshot` captures inside the game process with the bridge up
 (`ui.screenshot`, about a second while Unity writes the PNG). This means an
-occluded window still gives a true picture.
+occluded window still gives a true picture. During a campaign load the bridge
+refuses `ui.screenshot`, and the tool falls back to a desktop capture. That
+shows whatever window is on top.
 `raw cmd=ui.tooltip args={nation, kind}` returns the hover text behind a
 nation-panel number without opening the panel.
 `raw cmd=ui.describe args={kind, ...}` returns the long-form block behind a

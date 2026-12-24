@@ -24,6 +24,8 @@ if ($Help) {
 usage: build.ps1 [-Help]
 Compiles every .cs under src\ into TerraInvictaMCP.dll, written next to this
 script (Mods\Enabled\TerraInvictaMCP\), which is where the game loads it from.
+Writes TerraInvictaMCP.dll.game-sha256 beside it: the SHA-256 of the game's
+Assembly-CSharp.dll it compiled against, which the installer compares.
 Restart the game to pick up a new build.
   -Help        this message
 Requirements:
@@ -54,50 +56,8 @@ $TI  = if ($env:TI_ROOT) { $env:TI_ROOT } else { (Resolve-Path (Join-Path $Mod "
 $M   = Join-Path $TI "TerraInvicta_Data\Managed"
 $Out = Join-Path $Mod "TerraInvictaMCP.dll"
 
-if (-not (Test-Path $M)) {
-    Write-Host "no game assemblies at $M (set TI_ROOT)"; exit 2
-}
-if (-not (Test-Path (Join-Path $M "Assembly-CSharp.dll"))) {
-    Write-Host "no Assembly-CSharp.dll under $M -- $TI is not a Terra Invicta install (set TI_ROOT)"
-    exit 2
-}
-if (-not (Test-Path (Join-Path $M "UnityModManager\UnityModManager.dll"))) {
-    Write-Host "Unity Mod Manager not installed at $M\UnityModManager"; exit 2
-}
-
-$Refs = @(
-    "mscorlib.dll"
-    "System.dll"
-    "System.Core.dll"
-    "netstandard.dll"
-    "Assembly-CSharp.dll"
-    "Assembly-CSharp-firstpass.dll"
-    "Newtonsoft.Json.dll"
-    "Unity.Entities.dll"
-    "Unity.TextMeshPro.dll"
-    "UnityEngine.AssetBundleModule.dll"
-    "UnityEngine.AudioModule.dll"
-    "UnityEngine.CoreModule.dll"
-    "UnityEngine.IMGUIModule.dll"
-    "UnityEngine.ScreenCaptureModule.dll"
-    "UnityEngine.UI.dll"
-    "UnityEngine.UIModule.dll"
-    "UnityModManager\UnityModManager.dll"
-    "UnityModManager\0Harmony.dll"
-)
-$RefPaths = $Refs | ForEach-Object { Join-Path $M $_ }
-$Missing  = $RefPaths | Where-Object { -not (Test-Path $_) }
-if ($Missing) {
-    Write-Host "missing game assemblies:"
-    $Missing | ForEach-Object { Write-Host "  $_" }
-    exit 2
-}
-
-$SrcDir = Join-Path $Mod "src"
-if (-not (Test-Path $SrcDir)) { Write-Host "no src\ under $Mod"; exit 2 }
-$Src = @(Get-ChildItem $SrcDir -Filter *.cs -Recurse | Sort-Object FullName)
-if ($Src.Count -eq 0) { Write-Host "no .cs under $SrcDir"; exit 2 }
-
+# The compiler comes before the game checks: exit 3 tells the installer that this
+# machine cannot build at all, whatever else is missing.
 # Roslyn's csc prints a version and exits 0. The pre-Roslyn .NET Framework
 # compiler does not know the switch: it exits nonzero with error CS2007.
 function Test-RoslynCsc($Path, [string[]]$Prefix = @()) {
@@ -161,21 +121,99 @@ if (-not $Compiler) {
     exit 3
 }
 
+if (-not (Test-Path $M)) {
+    Write-Host "no game assemblies at $M (set TI_ROOT)"; exit 2
+}
+if (-not (Test-Path (Join-Path $M "Assembly-CSharp.dll"))) {
+    Write-Host "no Assembly-CSharp.dll under $M -- $TI is not a Terra Invicta install (set TI_ROOT)"
+    exit 2
+}
+if (-not (Test-Path (Join-Path $M "UnityModManager\UnityModManager.dll"))) {
+    Write-Host "Unity Mod Manager not installed at $M\UnityModManager"; exit 2
+}
+
+$Refs = @(
+    "mscorlib.dll"
+    "System.dll"
+    "System.Core.dll"
+    "netstandard.dll"
+    "Assembly-CSharp.dll"
+    "Assembly-CSharp-firstpass.dll"
+    "Newtonsoft.Json.dll"
+    "Unity.Entities.dll"
+    "Unity.TextMeshPro.dll"
+    "UnityEngine.AssetBundleModule.dll"
+    "UnityEngine.AudioModule.dll"
+    "UnityEngine.CoreModule.dll"
+    "UnityEngine.IMGUIModule.dll"
+    "UnityEngine.ScreenCaptureModule.dll"
+    "UnityEngine.UI.dll"
+    "UnityEngine.UIModule.dll"
+    "UnityModManager\UnityModManager.dll"
+    "UnityModManager\0Harmony.dll"
+)
+$RefPaths = $Refs | ForEach-Object { Join-Path $M $_ }
+$Missing  = $RefPaths | Where-Object { -not (Test-Path $_) }
+if ($Missing) {
+    Write-Host "missing game assemblies:"
+    $Missing | ForEach-Object { Write-Host "  $_" }
+    exit 2
+}
+
+$SrcDir = Join-Path $Mod "src"
+if (-not (Test-Path $SrcDir)) { Write-Host "no src\ under $Mod"; exit 2 }
+$Src = @(Get-ChildItem $SrcDir -Filter *.cs -Recurse | Sort-Object FullName)
+if ($Src.Count -eq 0) { Write-Host "no .cs under $SrcDir"; exit 2 }
+
+# Compiled in a temporary directory and moved into place only on success, so a
+# build that fails at any point, a full disk included, leaves the DLL and its
+# stamp as they were. The directory is inside the mod folder so that the move is
+# a rename on one filesystem. The file keeps its final name because the compiler
+# takes the assembly name from it.
+$Tmp = Join-Path $Mod (".build." + [guid]::NewGuid().ToString("N"))
+$New = Join-Path $Tmp "TerraInvictaMCP.dll"
+
 # mcs and csc take the same job with different switch spellings; keep the two
 # argument lists apart rather than trying to share one.
 if ($Kind -eq "mcs") {
-    $CArgs = @("-target:library", "-nostdlib", "-noconfig", "-out:$Out")
+    $CArgs = @("-target:library", "-nostdlib", "-noconfig", "-out:$New")
     $CArgs += ($RefPaths | ForEach-Object { "-r:$_" })
 } else {
-    $CArgs = @("/target:library", "/nostdlib", "/noconfig", "/out:$Out")
+    $CArgs = @("/target:library", "/nostdlib", "/noconfig", "/out:$New")
     $CArgs += ($RefPaths | ForEach-Object { "/reference:$_" })
 }
 $CArgs += $Src.FullName
 
 Write-Host "Compiling $($Src.Count) source file(s) with $(@($Compiler) + $Prefix -join ' ')"
-& $Compiler @Prefix @CArgs
-if ($LASTEXITCODE -ne 0) {
-    Write-Host "build FAILED (exit $LASTEXITCODE)"
+try {
+    New-Item -ItemType Directory -Path $Tmp -ErrorAction Stop | Out-Null
+
+    # Hashed before the compile: a game update that lands mid-compile then leaves
+    # a stamp that does not match the installed game, so the installer builds again.
+    $GameSha = ""
+    try { $GameSha = (Get-FileHash -LiteralPath (Join-Path $M "Assembly-CSharp.dll") -Algorithm SHA256 -ErrorAction Stop).Hash }
+    catch { }
+    if ($GameSha) {
+        Set-Content -LiteralPath "$New.game-sha256" -Value ($GameSha.ToLower()) -Encoding ASCII -ErrorAction Stop
+    }
+    & $Compiler @Prefix @CArgs
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host "build FAILED (exit $LASTEXITCODE)"
+        exit 1
+    }
+    if ($GameSha) {
+        Move-Item -LiteralPath $New -Destination $Out -Force -ErrorAction Stop
+        Move-Item -LiteralPath "$New.game-sha256" -Destination "$Out.game-sha256" -Force -ErrorAction Stop
+    } else {
+        # The old stamp describes the old DLL, so it must not outlive it.
+        if (Test-Path "$Out.game-sha256") { Remove-Item -LiteralPath "$Out.game-sha256" -Force -ErrorAction Stop }
+        Move-Item -LiteralPath $New -Destination $Out -Force -ErrorAction Stop
+        Write-Host "Get-FileHash failed: the DLL has no record of the game build it is for"
+    }
+} catch {
+    Write-Host "build FAILED: $($_.Exception.Message)"
     exit 1
+} finally {
+    if (Test-Path $Tmp) { Remove-Item -LiteralPath $Tmp -Recurse -Force }
 }
 Write-Host "Built: $Out ($((Get-Item $Out).Length) bytes)"
