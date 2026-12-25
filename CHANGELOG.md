@@ -3,7 +3,7 @@
 All notable changes to TerraInvictaMCP. Format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [Unreleased]
+## [0.3.0] - 2026-12-24
 
 ### Added
 
@@ -35,8 +35,7 @@ All notable changes to TerraInvictaMCP. Format follows
 - Update the server and the DLL together for this fix. A server older than this
   change, paired with this DLL, reads the refusal as "no campaign" in
   `main_menu`, fails `campaign_new` at once, and reports refused `modcheck`
-  entries as missing. The version match in `selftest` cannot show this pairing
-  until the next release raises the version.
+  entries as missing. `selftest` shows that pairing as a version mismatch.
 - `ai_autopilot` could crash the game on 1.0.65 when it released while the AI
   factions were planning. The planner's faction list could shrink under a
   planning pass, and the pass then read past its end. The pass now ends and

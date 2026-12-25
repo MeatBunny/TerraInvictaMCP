@@ -29,7 +29,7 @@ namespace TerraInvictaMCP
 
     public static partial class Verbs
     {
-        public const string ModVersion = "0.2.0";
+        public const string ModVersion = "0.3.0";
 
         // query.state fans out over one object's members; a ref list longer than this
         // is a graph the client should walk with more queries instead.
